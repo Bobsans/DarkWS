@@ -69,6 +69,36 @@ It exposes `Code`, `Action`, `RequestId`, and optional `ErrorData` (`JsonElement
 Cancelling a request or timing out does not undo server work. Once a write has
 started, caller cancellation does not cancel the shared socket.
 
+### Request policies and retries
+
+```csharp
+var options = new DarkWsClientOptions {
+    Endpoint = new Uri("wss://example.com/ws"),
+    RequestOptions = action => action == "item:read"
+        ? new DarkWsRequestOptions { ConnectionClosedRetries = 1, RetryJitter = TimeSpan.FromMilliseconds(250) }
+        : null
+};
+await using var reader = new DarkWsClient(options);
+var item = await reader.RequestWithOptionsAsync<Item>("item:read",
+    new DarkWsRequestOptions { Timeout = TimeSpan.FromSeconds(5), TimeoutRetries = 1 },
+    new { id = 42 }, ct);
+```
+
+`RequestOptions` runs once per application call, including ordinary `RequestAsync`.
+Each non-null per-call setting overrides the corresponding action default. Each
+attempt gets a fresh id and reply deadline. All attempts occupy one slot in
+`PendingRequestCount`. Use a cancellation token to bound the entire operation.
+
+Both retry budgets default to zero. Only retry **idempotent actions**. The server
+may already have completed a timed-out request. `ConnectionClosedRetries` covers
+disconnects and connection wait timeouts. `TimeoutRetries` covers reply timeouts.
+`RetryJitter` sets the maximum random delay before each retry. A server rejection,
+explicit close, permanent failure or cancellation ends the call.
+
+`SendAsync(data, cancellationToken: ct)` writes JSON without awaiting a response.
+Use `jsonify: false` for raw text. Use the dedicated authentication methods for
+commands that require an acknowledgement. Raw sends and controls never retry.
+
 ## Notifications
 
 ```csharp
@@ -178,10 +208,11 @@ reports background failures.
   instances for separate accounts or endpoints.
 - `ConnectAsync` joins one shared connection attempt. Caller cancellation stops only
   that caller's wait.
-- Transport failures reconnect with exponential jitter up to 30 seconds. Requests
-  already sent fail and are never replayed; new requests wait for readiness.
-- With `Reconnect = false`, a dropped socket stays down, and later requests fail until
-  an explicit `ConnectAsync`.
+- Transport failures reconnect with exponential jitter up to 30 seconds. Sent
+  requests fail unless a retry is configured. New requests wait for readiness.
+- `ReconnectAsync` skips backoff or replaces an opening attempt. It keeps a ready socket.
+- With `Reconnect = false`, only an explicit connect or a configured request retry
+  can reopen a dropped socket.
 - Server-rejected credentials, a failing token provider or socket callback, HTTP 401
   or 403, protocol errors, and notification overflow stop automatic retry.
 - `CloseAsync` stops recovery and rejects waiters until the next `ConnectAsync`.
@@ -213,12 +244,16 @@ endpoint's query token.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `Endpoint` | required | `ws://` or `wss://` URI |
+| `Query` | none | Function returning additional URL parameters for each attempt, encoded and appended to the endpoint |
+| `RequestOptions` | none | Per-action defaults for reply timeout, retries and jitter |
+| `ControlTimeout` | 30 s | Authentication and logout replies, including restoration. Set `null` to inherit `RequestTimeout` |
+| `ReconnectTimeout` | 1 s | Base delay for reconnect backoff |
 | `ConnectionTimeout` | 30 s | Opening the socket |
 | `SendTimeout` | 30 s | Writing a message |
-| `RequestTimeout` | 5 min | Waiting for a reply; `Timeout.InfiniteTimeSpan` disables it |
+| `RequestTimeout` | 60 s | Waiting for a reply; `Timeout.InfiniteTimeSpan` disables it |
 | `CloseTimeout` | 5 s | Graceful close in `DisposeAsync` |
 | `Reconnect` | `true` | Reconnect after transport failures |
-| `PingInterval` / `PongTimeout` | 30 s each | Heartbeat |
+| `PingInterval` / `PongTimeout` | 30 s each | Idle time before a ping / deadline for its pong |
 | `MaxMessageSizeBytes` | 1 MiB | Largest incoming message, all fragments included |
 | `MaxPendingRequests` | 256 | Pending calls, including authentication and connection waits |
 | `NotificationQueueCapacity` | 256 | Queued notifications before overflow |
@@ -230,6 +265,11 @@ Finite timeouts must be 1 to 4294967294 milliseconds. Connection, send, and repl
 waits are separate, so a call can take their sum; use a cancellation token for an
 overall deadline. Server backpressure can delay `pong`, so tune the heartbeat for
 your workload.
+
+Each successful message write and each received data fragment restarts `PingInterval`,
+including authentication traffic and `pong`. Pings resume after a full idle interval.
+Once a ping is sent, only `pong` completes its wait; other traffic does not extend
+`PongTimeout`. A new connection starts a fresh idle interval.
 
 The client closes the socket with status 1003 if the server sends a binary frame.
 

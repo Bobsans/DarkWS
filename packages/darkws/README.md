@@ -45,6 +45,13 @@ client.dispose();
 
 For an application-wide client created on first use, see `DarkWs.lazy()`.
 
+Pass `{ signal: controller.signal }` as the third request argument to cancel
+connection waits, retry delays or pending replies. Use `onActionAsync` for
+ordered callbacks. With a token provider, a failed session restoration closes
+the socket by default. Set `requireAuthentication: false` only if anonymous
+fallback is appropriate. After logout, sign in explicitly with
+`authenticate(token)` to enable that provider again.
+
 ## Documentation
 
 - [Browser client](https://bobsans.github.io/DarkWS/clients/browser): requests,

@@ -99,19 +99,36 @@ code comes from the application.
 
 ## Client lifecycle contract
 
-Both clients speak the same protocol but keep different lifecycle policies:
+Both clients use the same protocol. The table shows defaults without per-call retries.
 
 | Case | Browser `DarkWs` | .NET `DarkWsClient` |
 | --- | --- | --- |
 | Socket drops with reconnect disabled | Pending calls fail; no background retry. The next request or send opens a new socket. | Pending calls fail. Later calls fail until an explicit `ConnectAsync`. |
-| Automatic authentication receives `auth:failed` | Queued calls reject with `ErrorResponse`. `sessionRestoreFailed` fires, then `open` signals readiness without a session; later calls go out anonymously. | Readiness fails with `DarkWsResponseException`. The state becomes `Disconnected` with the reason, and retries stop until `ConnectAsync`. |
-| Token provider throws | Same failure event and anonymous fallback if the socket is still open. | Permanent readiness failure until `ConnectAsync`. |
-| Token provider returns no token | Connects anonymously, without `sessionRestoreFailed`. | Permanent readiness failure. |
+| Automatic authentication receives `auth:failed` | Queued calls reject with `ErrorResponse`. The client emits `sessionRestoreFailed` and closes without `open`. | Readiness fails with `DarkWsResponseException`. The state becomes `Disconnected`. |
+| Token provider throws or returns no token | Session restoration fails and the socket closes. | Readiness fails and the socket closes. |
 
-In the browser, `connected` and `open` report the transport and do not prove that
-authentication succeeded. In .NET, `Connected` follows successful restoration.
-`LazyDarkWs` follows the browser policy; its `close()` additionally lets the next use
-reconnect.
+After a restoration failure both clients require an explicit connection attempt.
+Use `requireAuthentication: false` in the browser to allow anonymous fallback.
+Without a token provider both clients skip automatic token authentication.
 
 Neither client keeps tokens passed to manual authentication. Reconnects use only the
-application's `query` or token provider.
+application's current credentials. Logout suppresses the token provider until
+the next successful manual login. Clear query and cookie credentials separately.
+
+### Matching policies
+
+| .NET | Browser |
+| --- | --- |
+| `RequestWithOptionsAsync`, `RequestOptions` | `request(action, payload, options)`, `requestOptions` |
+| `ConnectionClosedRetries`, `TimeoutRetries`, `RetryJitter` | `retry.connectionClosed`, `retry.timeout`, `retry.jitter` (ms) |
+| `CancellationToken`, `OnAsync` | `AbortSignal`, `onActionAsync` |
+| `ConnectAsync`, `ReconnectAsync`, `CloseAsync` | `connectAsync()`, `reconnect()`, `closeAsync()` |
+| `SendAsync`, `PendingRequestCount`, `Query` | `send()`, `pendingRequestCount`, `query` |
+
+Both clients default to a 60 s reply timeout, 30 s each for connection, send,
+authentication, idle ping and pong, 5 s for closing and a 1 s reconnect base.
+The incoming message limit is 1 MiB. Pending requests and queued notifications
+each have a limit of 256. Both clients require a text pong and reject malformed
+protocol messages by default.
+Use `requireData: true` only for requests expecting data. Enable retries only for
+idempotent actions. Browser send and close deadlines bound local waits.

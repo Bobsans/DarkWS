@@ -14,6 +14,7 @@ class MockWebSocket {
   static instances: MockWebSocket[] = [];
 
   readyState = MockWebSocket.CONNECTING;
+  bufferedAmount = 0;
   sent: unknown[] = [];
   readonly url: string;
   private readonly listeners = new Map<string, ((event: Event) => void)[]>();
@@ -128,12 +129,63 @@ describe("DarkWs", () => {
       expect(socket.readyState).toBe(MockWebSocket.OPEN);
       await vi.advanceTimersByTimeAsync(1);
       expect(socket.readyState).toBe(MockWebSocket.CLOSED);
-      await vi.advanceTimersByTimeAsync(2499);
+      await vi.advanceTimersByTimeAsync(499);
       expect(MockWebSocket.instances).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(1);
       expect(MockWebSocket.instances).toHaveLength(2);
       client.dispose();
     });
+
+  it("allows exactly 1 MiB by default and rejects one more UTF-8 byte", () => {
+    const client = createClient({ maxMessageSizeBytes: undefined }).connect();
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    const prefix = JSON.stringify({ id: "@", action: "update", data: "€" });
+    const exact = prefix.padEnd(1024 * 1024 - 2);
+    const received = vi.fn();
+    client.onAction("update", received);
+    socket.serverText(exact);
+    expect(received).toHaveBeenCalledWith("€");
+    expect(client.connected).toBe(true);
+    socket.serverText(exact + " ");
+    expect(client.closed).toBe(true);
+    expect(received).toHaveBeenCalledTimes(1);
+    client.dispose();
+  });
+
+  it("uses a 30-second send deadline and a 5-second close deadline by default", async () => {
+    const client = createClient({ pingInterval: 60000 }).connect();
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    socket.bufferedAmount = 1;
+    const failed = expect(client.request("slow")).rejects.toMatchObject({ name: "TimeoutError" });
+    await vi.advanceTimersByTimeAsync(29999);
+    expect(client.pendingRequestCount).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await failed;
+    expect(socket.sent).toEqual([]);
+    vi.spyOn(socket, "close").mockImplementation(() => { socket.readyState = MockWebSocket.CLOSING; });
+    const closed = vi.fn();
+    const closing = client.closeAsync().catch(closed);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(closed).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await closing;
+    expect(closed).toHaveBeenCalledWith(expect.objectContaining({ name: "TimeoutError" }));
+    client.dispose();
+  });
+
+  it("honors explicit zero send and message limits", async () => {
+    const client = createClient({ sendTimeout: 0, maxMessageSizeBytes: 0 }).connect();
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    socket.bufferedAmount = 1;
+    await client.send("now", false);
+    expect(socket.sent).toEqual(["now"]);
+    socket.serverMessage({ id: "@", action: "large", data: "x".repeat(1024 * 1024) });
+    expect(client.connected).toBe(true);
+    client.dispose();
+  });
 
   it("preserves zero deadlines and disabled reconnect", async () => {
     const client = createClient({ requestTimeout: 0, pongTimeout: 0, reconnect: false, pingInterval: 100000 }).connect();
@@ -251,6 +303,7 @@ describe("DarkWs", () => {
       socket.open();
       await vi.advanceTimersByTimeAsync(0);
       expect(socket.sent).toEqual(["auth:valid"]);
+      expect(client.pendingRequestCount).toBe(1);
       socket.serverText("auth:success");
       await vi.advanceTimersByTimeAsync(0);
       socket.serverMessage({ id: JSON.parse(socket.sent[1] as string).id, data: 42 });
@@ -343,7 +396,7 @@ describe("DarkWs", () => {
   });
 
   it.each([null, 42, {}, { toString: null, valueOf: null }])("rejects invalid response error %j and releases capacity", async error => {
-    const client = createClient({ maxPendingRequests: 1, requestTimeout: 10 }).connect();
+    const client = createClient({ maxPendingRequests: 1, requestTimeout: 10, strictProtocol: false }).connect();
     const socket = MockWebSocket.instances[0];
     socket.open();
     const rejected = expect(client.request("invalid-error")).rejects.toBeInstanceOf(TypeError);
@@ -369,7 +422,7 @@ describe("DarkWs", () => {
     { id: "@", action: "" }, { id: "@", action: "tick", error: null },
     { id: "@", action: "tick", error: "denied" },
   ])("ignores invalid envelopes without disturbing pending requests: %j", async envelope => {
-    const client = createClient().connect();
+    const client = createClient({ strictProtocol: false }).connect();
     const socket = MockWebSocket.instances[0];
     const listener = vi.fn();
     client.on("message", listener);
@@ -432,6 +485,52 @@ describe("DarkWs", () => {
     expect(closed.at(-1)).toBe(true);
     client.dispose();
     expect(client.isCurrentSocket(opened[1])).toBe(false);
+  });
+
+  it.each(["auth:success", "auth:failed", "logout:success"])("ignores stale control reply %s after replacing a closing socket", async reply => {
+    const client = createClient().connect();
+    const first = MockWebSocket.instances[0];
+    first.open();
+    // Native close is asynchronous, so old messages can still be queued during replacement.
+    vi.spyOn(first, "close").mockImplementation(() => { first.readyState = MockWebSocket.CLOSING; });
+    client.close();
+    client.connect();
+    const second = MockWebSocket.instances[1];
+    second.open();
+    const result = reply.startsWith("auth:") ? client.authenticate("new-token") : client.logout();
+    const settled = vi.fn();
+    void result.then(settled, settled);
+    await vi.advanceTimersByTimeAsync(0);
+    first.serverText(reply);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).not.toHaveBeenCalled();
+    expect(client.pendingRequestCount).toBe(1);
+    second.serverText(reply.startsWith("auth:") ? "auth:success" : "logout:success");
+    await result;
+    client.dispose();
+  });
+
+  it.each(["replace", "close", "dispose"])("ignores queued broadcasts after %s", action => {
+    const client = createClient().connect();
+    const first = MockWebSocket.instances[0];
+    first.open();
+    const listener = vi.fn();
+    client.onAction("tick", listener);
+    vi.spyOn(first, "close").mockImplementation(() => { first.readyState = MockWebSocket.CLOSING; });
+    if (action === "dispose") client.dispose();
+    else client.close();
+    if (action === "replace") {
+      client.connect();
+      MockWebSocket.instances[1].open();
+    }
+    first.serverMessage({ id: "@", action: "tick", data: "stale" });
+    expect(listener).not.toHaveBeenCalled();
+    if (action === "replace") {
+      MockWebSocket.instances[1].serverMessage({ id: "@", action: "tick", data: "current" });
+      expect(listener).toHaveBeenCalledExactlyOnceWith("current");
+    }
+    client.dispose();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   describe("reconnectOnVisible", () => {
@@ -855,7 +954,7 @@ describe("DarkWs", () => {
   });
 
   it("rejects queued requests when session restore fails and continues without a session", async () => {
-    const client = createClient({ authenticationToken: () => "expired" }).connect();
+    const client = createClient({ authenticationToken: () => "expired", requireAuthentication: false }).connect();
     const socket = MockWebSocket.instances[0];
     const opened = vi.fn();
     const restoreFailed = vi.fn();
@@ -882,7 +981,7 @@ describe("DarkWs", () => {
 
   it("lets a restore-failure listener close the socket before anonymous readiness", async () => {
     const failure = new Error("Token provider failed");
-    const client = createClient({ authenticationToken: () => { throw failure; } }).connect();
+    const client = createClient({ authenticationToken: () => { throw failure; }, requireAuthentication: false }).connect();
     const opened = vi.fn();
     const restoreFailed = vi.fn(() => client.close());
     client.on("sessionRestoreFailed", restoreFailed);
@@ -913,7 +1012,7 @@ describe("DarkWs", () => {
   });
 
   it.each([undefined, null, ""])("connects without authentication when the provider returns %j", async token => {
-    const client = createClient({ authenticationToken: () => token }).connect();
+    const client = createClient({ authenticationToken: () => token, requireAuthentication: false }).connect();
     const restoreFailed = vi.fn();
     client.on("sessionRestoreFailed", restoreFailed);
     const socket = MockWebSocket.instances[0];
@@ -1085,11 +1184,11 @@ describe("DarkWs", () => {
   });
 
   it("keeps a socket whose pong is late while other frames keep arriving", async () => {
-    const client = createClient({ pingInterval: 100, pongTimeout: 50 }).connect();
+    const client = createClient({ pingInterval: 100, pongTimeout: 50, requirePong: false }).connect();
     const socket = MockWebSocket.instances[0];
     socket.open();
     for (let ping = 0; ping < 3; ping++) {
-      await vi.advanceTimersByTimeAsync(ping === 0 ? 100 : 60);
+      await vi.advanceTimersByTimeAsync(100);
       expect(socket.sent.filter((data) => data === "ping")).toHaveLength(ping + 1);
       await vi.advanceTimersByTimeAsync(40);
       socket.serverText(JSON.stringify({ id: "@", action: "sync", data: ping }));
@@ -1097,6 +1196,69 @@ describe("DarkWs", () => {
     await vi.advanceTimersByTimeAsync(40);
     expect(socket.readyState).toBe(MockWebSocket.OPEN);
     expect(MockWebSocket.instances).toHaveLength(1);
+    client.dispose();
+  });
+
+  it.each(["send", "request", "auth", "logout", "message", "pong"])("restarts the idle ping interval after %s", async activity => {
+    const client = createClient({ pingInterval: 100, pongTimeout: 0 }).connect();
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    await vi.advanceTimersByTimeAsync(60);
+    if (activity === "send") await client.send("raw", false);
+    if (activity === "request") void client.request("read").catch(() => {});
+    if (activity === "auth") void client.authenticate("token").catch(() => {});
+    if (activity === "logout") void client.logout().catch(() => {});
+    if (activity === "message") socket.serverMessage({ id: "@", action: "tick" });
+    if (activity === "pong") socket.serverText("pong");
+    await vi.advanceTimersByTimeAsync(99);
+    expect(socket.sent).not.toContain("ping");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(socket.sent.filter(value => value === "ping")).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(socket.sent.filter(value => value === "ping")).toHaveLength(2);
+    client.dispose();
+  });
+
+  it.each(["send", "receive"])("suppresses pings throughout continuous %s activity", async direction => {
+    const client = createClient({ pingInterval: 100 }).connect();
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    for (let index = 0; index < 5; index++) {
+      await vi.advanceTimersByTimeAsync(60);
+      if (direction === "send") await client.send("raw", false);
+      else socket.serverMessage({ id: "@", action: "tick" });
+      expect(socket.sent).not.toContain("ping");
+    }
+    await vi.advanceTimersByTimeAsync(99);
+    expect(socket.sent).not.toContain("ping");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(socket.sent.at(-1)).toBe("ping");
+    client.dispose();
+  });
+
+  it("does not postpone an outstanding pong deadline on outgoing activity", async () => {
+    const client = createClient({ pingInterval: 100, pongTimeout: 50 }).connect();
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(socket.sent).toEqual(["ping"]);
+    await vi.advanceTimersByTimeAsync(40);
+    await client.send("raw", false);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(socket.readyState).toBe(MockWebSocket.CLOSED);
+    client.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not postpone a ping when a send fails", async () => {
+    const client = createClient({ pingInterval: 100 }).connect();
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    await vi.advanceTimersByTimeAsync(60);
+    vi.spyOn(socket, "send").mockImplementationOnce(() => { throw new Error("send failed"); });
+    await expect(client.send("raw", false)).rejects.toThrow("send failed");
+    await vi.advanceTimersByTimeAsync(40);
+    expect(socket.sent).toEqual(["ping"]);
     client.dispose();
   });
 
@@ -1244,6 +1406,301 @@ describe("DarkWs", () => {
 
     await rejected;
     client.dispose();
+  });
+
+  describe("shared client behavior", () => {
+    it("does not bypass an in-flight command after cancelling a queued control", async () => {
+      const client = createClient().connect();
+      const socket = MockWebSocket.instances[0];
+      socket.open();
+      const first = client.authenticate("first");
+      const controller = new AbortController();
+      const cancelled = expect(client.logout(controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+      await vi.advanceTimersByTimeAsync(0);
+      controller.abort();
+      await cancelled;
+      const next = new AbortController();
+      const last = expect(client.authenticate("last", next.signal)).rejects.toMatchObject({ name: "AbortError" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(socket.sent).toEqual(["auth:first"]);
+      socket.serverText("auth:success");
+      await first;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(socket.sent).toEqual(["auth:first", "auth:last"]);
+      next.abort();
+      await last;
+      expect(client.closed).toBe(true);
+      client.dispose();
+    });
+
+    it("bounds the browser send queue without writing cancelled or expired calls", async () => {
+      expect(() => createClient({ sendTimeout: -1 })).toThrow(RangeError);
+      const client = DarkWs.lazy({ ...baseOptions, sendTimeout: 25 });
+      const ready = client.connectAsync();
+      const socket = MockWebSocket.instances[0];
+      socket.open();
+      await ready;
+      socket.bufferedAmount = 10;
+      const failed = expect(client.request("slow")).rejects.toMatchObject({ name: "TimeoutError" });
+      await vi.advanceTimersByTimeAsync(26);
+      await failed;
+      const controller = new AbortController();
+      const cancelled = expect(client.send("skip", false, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+      await vi.advanceTimersByTimeAsync(1);
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(10);
+      await cancelled;
+      const sent = client.send("ok", false);
+      await vi.advanceTimersByTimeAsync(1);
+      socket.bufferedAmount = 0;
+      await vi.advanceTimersByTimeAsync(10);
+      await sent;
+      expect(socket.sent).toEqual(["ok"]);
+      await client.closeAsync();
+      expect(client.pendingRequestCount).toBe(0);
+    });
+
+    it.each([true, false])("limits native close waits, close arrives = %s", async arrives => {
+      const client = createClient({ closeTimeout: 25 }).connect();
+      const socket = MockWebSocket.instances[0];
+      socket.open();
+      vi.spyOn(socket, "close").mockImplementation(() => { socket.readyState = MockWebSocket.CLOSING; });
+      const closing = client.closeAsync();
+      if (arrives) {
+        socket.serverClose();
+        await closing;
+      } else {
+        const failed = expect(closing).rejects.toMatchObject({ name: "TimeoutError" });
+        await vi.advanceTimersByTimeAsync(25);
+        await failed;
+      }
+      expect(vi.getTimerCount()).toBe(0);
+      client.dispose();
+    });
+
+    it("cancels a connection wait without cancelling the shared connection", async () => {
+      const client = createClient();
+      const controller = new AbortController();
+      const ready = client.connectAsync();
+      const waiting = expect(client.request("old", undefined, { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+      controller.abort();
+      await waiting;
+      const socket = MockWebSocket.instances[0];
+      socket.open();
+      await ready;
+      expect(socket.sent).toEqual([]);
+      expect(client.pendingRequestCount).toBe(0);
+      client.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("removes a sent request and ignores its late reply", async () => {
+      const client = createClient({ maxPendingRequests: 1 }).connect();
+      const socket = MockWebSocket.instances[0];
+      socket.open();
+      const controller = new AbortController();
+      const rejected = expect(client.request("old", 1, { signal: controller.signal })).rejects.toThrow("stop");
+      await vi.advanceTimersByTimeAsync(0);
+      controller.abort(new Error("stop"));
+      await rejected;
+      const next = client.request("new");
+      await vi.advanceTimersByTimeAsync(0);
+      const [first, second] = socket.sent.map(item => JSON.parse(item as string));
+      socket.serverMessage({ id: first.id, data: 1 });
+      socket.serverMessage({ id: second.id, data: 2 });
+      await expect(next).resolves.toBe(2);
+      client.dispose();
+    });
+
+    it("aborts retry jitter and refuses pre-cancelled work", async () => {
+      vi.spyOn(Math, "random").mockReturnValue(0.5);
+      const controller = new AbortController();
+      const client = createClient({ requestOptions: () => ({ signal: controller.signal }) }).connect();
+      const socket = MockWebSocket.instances[0];
+      socket.open();
+      const failed = expect(client.request("read", 1, { timeout: 1, retry: { timeout: 1, jitter: 100 } })).rejects.toThrow("cancel");
+      await vi.advanceTimersByTimeAsync(2);
+      controller.abort(new Error("cancel"));
+      await failed;
+      await expect(client.request("cancelled")).rejects.toThrow("cancel");
+      await vi.advanceTimersByTimeAsync(200);
+      expect(socket.sent).toHaveLength(1);
+      expect(client.pendingRequestCount).toBe(0);
+      client.dispose();
+    });
+
+    it("serializes async callbacks while allowing nested requests and isolating failures", async () => {
+      const client = DarkWs.lazy(baseOptions);
+      const errors = vi.fn();
+      client.on("clientError", errors);
+      const order: number[] = [];
+      const unsubscribe = client.onActionAsync<number>("event", async n => {
+        order.push(n);
+        if (n === 1) order.push(await client.request<number>("inside"));
+        else throw new Error("handler");
+      });
+      const socket = MockWebSocket.instances[0];
+      socket.open();
+      socket.serverMessage({ id: "@", action: "event", data: 1 });
+      socket.serverMessage({ id: "@", action: "event", data: 2 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.pendingRequestCount).toBe(1);
+      expect(order).toEqual([1]);
+      socket.serverMessage({ id: JSON.parse(socket.sent[0] as string).id, data: 3 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(order).toEqual([1, 3, 2]);
+      expect(errors).toHaveBeenCalledWith(expect.objectContaining({ message: "handler" }));
+      unsubscribe();
+      socket.serverMessage({ id: "@", action: "event", data: 4 });
+      expect(order).toEqual([1, 3, 2]);
+      client.reset(true);
+    });
+
+    it("bounds notifications and releases the next connection from a stalled callback", async () => {
+      const client = createClient({ notificationQueueCapacity: 1 }).connect();
+      const errors = vi.fn();
+      client.on("clientError", errors);
+      const signals: AbortSignal[] = [];
+      client.onActionAsync("update", async (_, signal) => {
+        signals.push(signal);
+        await new Promise<void>(() => {});
+      });
+      const first = MockWebSocket.instances[0];
+      first.open();
+      const update = { id: "@", action: "update" };
+      first.serverMessage(update);
+      first.serverMessage(update);
+      expect(signals).toHaveLength(1);
+      first.serverMessage(update);
+      expect(errors).toHaveBeenCalledWith(expect.any(RangeError));
+      expect(signals[0].aborted).toBe(true);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(MockWebSocket.instances).toHaveLength(1);
+      client.connect();
+      const second = MockWebSocket.instances[1];
+      second.open();
+      second.serverMessage(update);
+      expect(signals).toHaveLength(2);
+      expect(signals[1].aborted).toBe(false);
+      client.dispose();
+    });
+
+    it("applies data conversions without touching the envelope and distinguishes missing from null", async () => {
+      const client = createClient({
+        encodeData: value => String(value),
+        decodeData: value => value === null ? null : Number(value),
+        requestOptions: () => ({ requireData: true }),
+      }).connect();
+      const socket = MockWebSocket.instances[0];
+      socket.open();
+      const event = vi.fn();
+      client.onAction("n", event);
+      socket.serverMessage({ id: "@", action: "n", data: "56" });
+      expect(event).toHaveBeenCalledWith(56);
+      const first = client.request("read", 42n);
+      const second = client.request("read");
+      const third = client.request("read");
+      await vi.advanceTimersByTimeAsync(0);
+      const [a, b, c] = socket.sent.map(item => JSON.parse(item as string));
+      expect(a).toMatchObject({ action: "read", data: "42" });
+      expect(b).not.toHaveProperty("data");
+      socket.serverMessage({ id: a.id, data: "17" });
+      socket.serverMessage({ id: b.id });
+      socket.serverMessage({ id: c.id, data: null });
+      await expect(first).resolves.toBe(17);
+      await expect(second).rejects.toThrow("Missing response data");
+      await expect(third).resolves.toBeNull();
+      client.dispose();
+    });
+
+    it.each(["", "expired", null, undefined])("stops by default on failed restoration using '%s'", async token => {
+      const client = createClient({ authenticationToken: () => token });
+      const opened = vi.fn();
+      client.on("open", opened);
+      const waiting = expect(client.connectAsync()).rejects.toThrow(token ? "auth:failed" : "Missing authentication token");
+      const socket = MockWebSocket.instances[0];
+      socket.open();
+      await vi.advanceTimersByTimeAsync(0);
+      if (token) socket.serverText("auth:failed");
+      await waiting;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(opened).not.toHaveBeenCalled();
+      expect(client.closed).toBe(true);
+      expect(MockWebSocket.instances).toHaveLength(1);
+      client.dispose();
+    });
+
+    it("suppresses automatic authentication after logout until a later login succeeds", async () => {
+      const provider = vi.fn(() => "automatic");
+      const client = createClient({ authenticationToken: provider }).connect();
+      const first = MockWebSocket.instances[0];
+      first.open();
+      await vi.advanceTimersByTimeAsync(0);
+      first.serverText("auth:success");
+      await vi.advanceTimersByTimeAsync(0);
+      const login = client.authenticate("earlier");
+      const logout = client.logout();
+      await vi.advanceTimersByTimeAsync(0);
+      first.serverText("auth:success");
+      await login;
+      await vi.advanceTimersByTimeAsync(0);
+      first.serverText("logout:success");
+      await logout;
+      first.serverClose();
+      client.reconnect();
+      const second = MockWebSocket.instances[1];
+      second.open();
+      expect(provider).toHaveBeenCalledTimes(1);
+      const later = client.authenticate("later");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(second.sent).toEqual(["auth:later"]);
+      second.serverText("auth:success");
+      await later;
+      second.serverClose();
+      client.reconnect();
+      MockWebSocket.instances[2].open();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(provider).toHaveBeenCalledTimes(2);
+      client.dispose();
+    });
+
+    it.each(["bad json", '{"id":"other","error":false}', '{"id":"@","action":"  "}'])("stops on a protocol violation %s", async text => {
+      const client = createClient().connect();
+      const socket = MockWebSocket.instances[0];
+      socket.open();
+      const failed = expect(client.request("read")).rejects.toBeInstanceOf(Error);
+      socket.serverText(text);
+      await failed;
+      expect(client.closed).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("counts incoming UTF-8 bytes and validates queue limits", () => {
+      expect(() => createClient({ notificationQueueCapacity: 0 })).toThrow(RangeError);
+      expect(() => createClient({ maxMessageSizeBytes: -1 })).toThrow(RangeError);
+      expect(() => createClient({ requireAuthentication: true })).toThrow(TypeError);
+      const client = createClient({ maxMessageSizeBytes: 4 }).connect();
+      const errors = vi.fn();
+      client.on("clientError", errors);
+      const socket = MockWebSocket.instances[0];
+      socket.open();
+      socket.serverText("pong");
+      expect(client.connected).toBe(true);
+      socket.serverText("€€");
+      expect(errors).toHaveBeenCalledWith(expect.any(RangeError));
+      expect(client.closed).toBe(true);
+    });
+
+    it("requires a pong by default even when data keeps arriving", async () => {
+      const client = createClient({ pingInterval: 100, pongTimeout: 50 }).connect();
+      const socket = MockWebSocket.instances[0];
+      socket.open();
+      await vi.advanceTimersByTimeAsync(125);
+      socket.serverMessage({ id: "@", action: "event" });
+      await vi.advanceTimersByTimeAsync(25);
+      expect(client.closed).toBe(true);
+      client.dispose();
+    });
   });
 
   describe("request retries", () => {
@@ -1722,15 +2179,17 @@ describe("DarkWs", () => {
     client.dispose();
   });
 
-  it("ignores invalid server JSON", () => {
-    const client = createClient().connect();
+  it("can ignore invalid server JSON", () => {
+    const client = createClient({ strictProtocol: false }).connect();
     const listener = vi.fn();
     client.on("message", listener);
     const socket = MockWebSocket.instances[0];
 
-    socket.serverMessage(undefined);
+    socket.open();
+    socket.serverText("not JSON");
 
     expect(listener).not.toHaveBeenCalled();
+    expect(client.connected).toBe(true);
     client.dispose();
   });
 

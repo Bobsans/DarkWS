@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
@@ -28,6 +29,10 @@ public sealed partial class DarkWsClient : IDarkWsClient {
     private long _authenticationVersion;
     private int _pendingCount;
     private int _queuedErrors;
+    private TaskCompletionSource _requestBoundary = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <inheritdoc />
+    public int PendingRequestCount => Volatile.Read(ref _pendingCount);
 
     /// <summary>Creates a client using default settings. No connection is opened.</summary>
     public DarkWsClient(Uri endpoint) : this(new DarkWsClientOptions { Endpoint = endpoint }) { }
@@ -61,11 +66,19 @@ public sealed partial class DarkWsClient : IDarkWsClient {
     public async Task ConnectAsync(CancellationToken cancellationToken = default) =>
         _ = await GetConnectionAsync(true, cancellationToken).ConfigureAwait(false);
 
-    private async Task<Connection> GetConnectionAsync(bool explicitly, CancellationToken cancellationToken) {
+    /// <inheritdoc />
+    public async Task ReconnectAsync(CancellationToken cancellationToken = default) =>
+        _ = await GetConnectionAsync(true, cancellationToken, restart: true).ConfigureAwait(false);
+
+    private async Task<Connection> GetConnectionAsync(bool explicitly, CancellationToken cancellationToken, bool restart = false, Task? boundary = null) {
         cancellationToken.ThrowIfCancellationRequested();
         Task<Connection> ready;
         lock (_sync) {
             ThrowIfDisposed();
+            if (boundary?.IsCompleted == true) {
+                throw Closed();
+            }
+
             if (_cycle is null) {
                 if (_closed && !explicitly) {
                     throw Closed();
@@ -77,6 +90,8 @@ public sealed partial class DarkWsClient : IDarkWsClient {
                 ChangeState(DarkWsClientState.Connecting);
                 var previousStop = _stopping;
                 cycle.Run = Task.Run(() => RunCycleAsync(cycle, previousStop));
+            } else if (restart && _state != DarkWsClientState.Connected && _cycle.Wake is { } wake) {
+                Observe(wake.CancelAsync());
             }
 
             ready = _cycle.Ready.Task;
@@ -89,18 +104,35 @@ public sealed partial class DarkWsClient : IDarkWsClient {
         }
     }
 
+    private Uri BuildEndpoint() {
+        if (_options.Query is null) {
+            return _options.Endpoint;
+        }
+
+        var builder = new UriBuilder(_options.Endpoint);
+        var extra = string.Join("&", _options.Query().Select(pair =>
+            Uri.EscapeDataString(pair.Key) + "=" + Uri.EscapeDataString(pair.Value)));
+        if (extra.Length > 0) {
+            builder.Query = builder.Query.Length > 1 ? builder.Query[1..] + "&" + extra : extra;
+        }
+
+        return builder.Uri;
+    }
+
     private async Task RunCycleAsync(Cycle cycle, Task previousStop) {
         var attempt = 0;
         try {
             await previousStop.ConfigureAwait(false);
             while (!cycle.Stop.IsCancellationRequested && !cycle.Stopping) {
                 using var connection = new Connection(cycle.Stop.Token);
+                using var wake = CancellationTokenSource.CreateLinkedTokenSource(cycle.Stop.Token);
                 lock (_sync) {
                     if (_cycle != cycle || cycle.Stopping) {
                         return;
                     }
 
                     cycle.Connection = connection;
+                    cycle.Wake = wake;
                 }
 
                 Exception failure;
@@ -108,7 +140,7 @@ public sealed partial class DarkWsClient : IDarkWsClient {
                 var establishing = true;
                 var receive = Task.CompletedTask;
                 var heartbeat = Task.CompletedTask;
-                using var attemptTimeout = CancellationTokenSource.CreateLinkedTokenSource(connection.Token);
+                using var attemptTimeout = CancellationTokenSource.CreateLinkedTokenSource(connection.Token, wake.Token);
                 try {
                     attemptTimeout.CancelAfter(_options.ConnectionTimeout);
                     var token = attemptTimeout.Token;
@@ -122,7 +154,16 @@ public sealed partial class DarkWsClient : IDarkWsClient {
                     }
 
                     connection.Socket.Options.CollectHttpResponseDetails = true;
-                    await connection.Socket.ConnectAsync(_options.Endpoint, token).ConfigureAwait(false);
+                    Uri endpoint;
+                    try {
+                        endpoint = BuildEndpoint();
+                    } catch {
+                        permanent = true;
+                        throw new DarkWsConnectionException("Query configuration failed.");
+                    }
+
+                    await connection.Socket.ConnectAsync(endpoint, token).ConfigureAwait(false);
+                    connection.RecordActivity();
                     receive = ReceiveAsync(connection);
                     if (_options.AuthenticationTokenProvider is { } provider && AutomaticAuthenticationEnabled()) {
                         string? authenticationToken;
@@ -161,7 +202,7 @@ public sealed partial class DarkWsClient : IDarkWsClient {
                             return;
                         }
 
-                        connection.Token.ThrowIfCancellationRequested();
+                        token.ThrowIfCancellationRequested();
                         ChangeState(DarkWsClientState.Connected);
                         cycle.Ready.TrySetResult(connection);
                     }
@@ -202,12 +243,17 @@ public sealed partial class DarkWsClient : IDarkWsClient {
 
                 connection.FailRequests(failure);
                 lock (_sync) {
+                    connection.Detached.TrySetResult();
                     if (_cycle != cycle || cycle.Stopping) {
                         return;
                     }
 
                     cycle.Connection = null;
-                    if (permanent || !_options.Reconnect) {
+                    if (permanent || (!_options.Reconnect && !wake.IsCancellationRequested)) {
+                        if (permanent) {
+                            EndRequests();
+                        }
+
                         cycle.Ready.TrySetException(failure);
                         _cycle = null;
                         _closed = true;
@@ -220,12 +266,22 @@ public sealed partial class DarkWsClient : IDarkWsClient {
                         cycle.Ready = NewCompletion<Connection>();
                     }
 
-                    ChangeState(DarkWsClientState.Reconnecting, failure);
-                    ReportError(failure);
+                    if (!wake.IsCancellationRequested) {
+                        ChangeState(DarkWsClientState.Reconnecting, failure);
+                        ReportError(failure);
+                    }
                 }
 
-                var delay = Math.Min(30_000, 1000 * Math.Pow(2, Math.Min(attempt++, 5)));
-                await Task.Delay(TimeSpan.FromMilliseconds(delay * (0.5 + Random.Shared.NextDouble() * 0.5)), cycle.Stop.Token).ConfigureAwait(false);
+                var delay = Math.Min(30_000, _options.ReconnectTimeout.TotalMilliseconds * Math.Pow(2, Math.Min(attempt++, 15)));
+                try {
+                    await Task.Delay(TimeSpan.FromMilliseconds(delay * (0.5 + Random.Shared.NextDouble() * 0.5)), wake.Token).ConfigureAwait(false);
+                } catch (OperationCanceledException) when (wake.IsCancellationRequested) {
+                    attempt = 0;
+                } finally {
+                    lock (_sync) {
+                        cycle.Wake = null;
+                    }
+                }
             }
         } catch (OperationCanceledException) when (cycle.Stop.IsCancellationRequested) {
             // Closing a cycle cancels delays and transport operations together.
@@ -259,8 +315,37 @@ public sealed partial class DarkWsClient : IDarkWsClient {
         _ = await RequestCoreAsync(action, payload, true, cancellationToken).ConfigureAwait(false);
 #pragma warning restore RS0026
 
-    private async Task<T> RequestTypedAsync<T>(string action, object? payload, bool hasPayload, CancellationToken cancellationToken) {
-        var data = await RequestCoreAsync(action, payload, hasPayload, cancellationToken).ConfigureAwait(false);
+    /// <inheritdoc />
+    public async Task SendAsync(object? data, bool jsonify = true, CancellationToken cancellationToken = default) {
+        cancellationToken.ThrowIfCancellationRequested();
+        var bytes = jsonify ? JsonSerializer.SerializeToUtf8Bytes(data, _options.JsonOptions)
+            : Encoding.UTF8.GetBytes(data as string ?? throw new ArgumentException("Raw messages must be strings.", nameof(data)));
+        var connection = await GetConnectionAsync(false, cancellationToken).ConfigureAwait(false);
+        var send = SendAsync(connection, bytes, cancellationToken);
+        Observe(send);
+        await send.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+#pragma warning disable RS0026
+    /// <inheritdoc />
+    public Task<TResponse> RequestWithOptionsAsync<TResponse>(string action, DarkWsRequestOptions options, CancellationToken cancellationToken = default) =>
+        RequestTypedAsync<TResponse>(action, null, false, cancellationToken, options);
+
+    /// <inheritdoc />
+    public Task<TResponse> RequestWithOptionsAsync<TResponse>(string action, DarkWsRequestOptions options, object? payload, CancellationToken cancellationToken = default) =>
+        RequestTypedAsync<TResponse>(action, payload, true, cancellationToken, options);
+
+    /// <inheritdoc />
+    public async Task RequestWithOptionsAsync(string action, DarkWsRequestOptions options, CancellationToken cancellationToken = default) =>
+        _ = await RequestCoreAsync(action, null, false, cancellationToken, options).ConfigureAwait(false);
+
+    /// <inheritdoc />
+    public async Task RequestWithOptionsAsync(string action, DarkWsRequestOptions options, object? payload, CancellationToken cancellationToken = default) =>
+        _ = await RequestCoreAsync(action, payload, true, cancellationToken, options).ConfigureAwait(false);
+#pragma warning restore RS0026
+
+    private async Task<T> RequestTypedAsync<T>(string action, object? payload, bool hasPayload, CancellationToken cancellationToken, DarkWsRequestOptions? options = null) {
+        var data = await RequestCoreAsync(action, payload, hasPayload, cancellationToken, options).ConfigureAwait(false);
         if (!data.HasValue) {
             throw new DarkWsProtocolException("The typed response has no data field.");
         }
@@ -268,10 +353,22 @@ public sealed partial class DarkWsClient : IDarkWsClient {
         return data.Value.Deserialize<T>(_options.JsonOptions)!;
     }
 
-    private async Task<JsonElement?> RequestCoreAsync(string action, object? payload, bool hasPayload, CancellationToken cancellationToken) {
+    // Called under _sync. Old retries must not cross an explicit close or a permanent failure.
+    private void EndRequests() {
+        _requestBoundary.TrySetResult();
+        _requestBoundary = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private async Task<JsonElement?> RequestCoreAsync(string action, object? payload, bool hasPayload, CancellationToken cancellationToken, DarkWsRequestOptions? options = null) {
         ArgumentException.ThrowIfNullOrWhiteSpace(action);
+        Task boundary;
         lock (_sync) {
             ThrowIfDisposed();
+            if (_closed) {
+                throw Closed();
+            }
+
+            boundary = _requestBoundary.Task;
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -281,18 +378,61 @@ public sealed partial class DarkWsClient : IDarkWsClient {
         }
 
         try {
-            var connection = await GetConnectionAsync(false, cancellationToken).ConfigureAwait(false);
-            return await ExchangeAsync(connection, action, payload, hasPayload, cancellationToken).ConfigureAwait(false);
+            var defaults = _options.RequestOptions?.Invoke(action);
+            var timeout = options?.Timeout ?? defaults?.Timeout ?? _options.RequestTimeout;
+            var closedRetries = options?.ConnectionClosedRetries ?? defaults?.ConnectionClosedRetries ?? 0;
+            var timeoutRetries = options?.TimeoutRetries ?? defaults?.TimeoutRetries ?? 0;
+            var jitter = options?.RetryJitter ?? defaults?.RetryJitter ?? TimeSpan.Zero;
+            ArgumentOutOfRangeException.ThrowIfNegative(closedRetries, nameof(DarkWsRequestOptions.ConnectionClosedRetries));
+            ArgumentOutOfRangeException.ThrowIfNegative(timeoutRetries, nameof(DarkWsRequestOptions.TimeoutRetries));
+            if (timeout != Timeout.InfiniteTimeSpan) {
+                DarkWsClientOptions.ValidateTimeout(timeout, nameof(DarkWsRequestOptions.Timeout));
+            }
+
+            if (jitter != TimeSpan.Zero) {
+                DarkWsClientOptions.ValidateTimeout(jitter, nameof(DarkWsRequestOptions.RetryJitter));
+            }
+
+            var retry = false;
+            while (true) {
+                cancellationToken.ThrowIfCancellationRequested();
+                // User serializers run outside the transport retry filters.
+                var id = Guid.NewGuid().ToString("N");
+                var bytes = SerializeRequest(id, action, payload, hasPayload);
+                Connection? connection = null;
+                try {
+                    connection = await GetConnectionAsync(retry, cancellationToken, boundary: boundary).ConfigureAwait(false);
+                    return await ExchangeAsync(connection, id, action, bytes, timeout, cancellationToken).ConfigureAwait(false);
+                } catch (DarkWsTimeoutException ex) when (ex.Stage == DarkWsTimeoutStage.Response && timeoutRetries > 0 && !boundary.IsCompleted) {
+                    timeoutRetries--;
+                } catch (Exception ex) when ((ex is DarkWsConnectionException or DarkWsTimeoutException { Stage: DarkWsTimeoutStage.Connection })
+                    && closedRetries > 0 && !boundary.IsCompleted) {
+                    closedRetries--;
+                    // A write can fail before the reader has retired this socket.
+                    if (connection is not null) {
+                        await connection.Detached.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                retry = true;
+                if (jitter > TimeSpan.Zero) {
+                    try {
+                        await boundary.WaitAsync(TimeSpan.FromTicks(Random.Shared.NextInt64(jitter.Ticks)), cancellationToken).ConfigureAwait(false);
+                        throw Closed();
+                    } catch (TimeoutException) {
+                        // The retry delay elapsed without a close.
+                    }
+                }
+            }
         } finally {
             Interlocked.Decrement(ref _pendingCount);
         }
     }
 
-    private async Task<JsonElement?> ExchangeAsync(Connection connection, string action, object? payload, bool hasPayload, CancellationToken cancellationToken) {
-        var id = Guid.NewGuid().ToString("N");
+    private byte[] SerializeRequest(string id, string action, object? payload, bool hasPayload) {
         using var stream = new MemoryStream();
         // The serializer takes escaping from the writer, not from JsonOptions, so the encoder is passed on explicitly.
-        await using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Encoder = _options.JsonOptions.Encoder })) {
+        using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Encoder = _options.JsonOptions.Encoder })) {
             writer.WriteStartObject();
             writer.WriteString("id", id);
             writer.WriteString("action", action);
@@ -304,15 +444,19 @@ public sealed partial class DarkWsClient : IDarkWsClient {
             writer.WriteEndObject();
         }
 
+        return stream.ToArray();
+    }
+
+    private async Task<JsonElement?> ExchangeAsync(Connection connection, string id, string action, byte[] bytes, TimeSpan timeout, CancellationToken cancellationToken) {
         var pending = new Pending(action);
         connection.Pending.TryAdd(id, pending);
         try {
-            var send = SendAsync(connection, stream.ToArray(), cancellationToken);
+            var send = SendAsync(connection, bytes, cancellationToken);
             Observe(send);
             // Caller cancellation stops waiting, never write already in progress on the shared socket.
             await send.WaitAsync(cancellationToken).ConfigureAwait(false);
             try {
-                return await pending.Completion.Task.WaitAsync(_options.RequestTimeout, cancellationToken).ConfigureAwait(false);
+                return await pending.Completion.Task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
             } catch (TimeoutException exception) when (exception is not DarkWsTimeoutException) {
                 throw new DarkWsTimeoutException(DarkWsTimeoutStage.Response);
             }
@@ -321,7 +465,7 @@ public sealed partial class DarkWsClient : IDarkWsClient {
         }
     }
 
-    private async Task SendAsync(Connection connection, byte[] bytes, CancellationToken callerToken, StrongBox<bool>? started = null) {
+    private async Task<bool> SendAsync(Connection connection, byte[] bytes, CancellationToken callerToken, StrongBox<bool>? started = null, bool onlyWhenIdle = false) {
         using var timeout = new CancellationTokenSource(_options.SendTimeout);
         using var queue = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, connection.Token, callerToken);
         try {
@@ -341,6 +485,11 @@ public sealed partial class DarkWsClient : IDarkWsClient {
                 throw connection.Failure ?? Closed();
             }
 
+            // A queued heartbeat may have been superseded by traffic while waiting for the send gate.
+            if (onlyWhenIdle && connection.IdleTime < _options.PingInterval) {
+                return false;
+            }
+
             // Publish the write failure before aborting the socket; otherwise the reader can
             // observe the abort first and incorrectly classify it as a connection timeout.
             await using var deadline = timeout.Token.Register(() => connection.Fail(new DarkWsTimeoutException(DarkWsTimeoutStage.Send)));
@@ -350,11 +499,14 @@ public sealed partial class DarkWsClient : IDarkWsClient {
 
             try {
                 await connection.Socket.SendAsync(bytes.AsMemory(), WebSocketMessageType.Text, true, connection.Token).ConfigureAwait(false);
+                connection.RecordActivity();
             } catch (Exception exception) {
                 var failure = connection.Failure ?? SafeFailure(exception);
                 connection.Fail(failure);
                 throw failure;
             }
+
+            return true;
         } finally {
             connection.SendGate.Release();
         }
@@ -427,7 +579,7 @@ public sealed partial class DarkWsClient : IDarkWsClient {
             Observe(send);
             await send.WaitAsync(cancellationToken).ConfigureAwait(false);
             try {
-                await pending.Completion.Task.WaitAsync(_options.RequestTimeout, cancellationToken).ConfigureAwait(false);
+                await pending.Completion.Task.WaitAsync(_options.ControlTimeout ?? _options.RequestTimeout, cancellationToken).ConfigureAwait(false);
             } catch (TimeoutException exception) when (exception is not DarkWsTimeoutException) {
                 throw new DarkWsTimeoutException(DarkWsTimeoutStage.Response);
             }
@@ -460,6 +612,7 @@ public sealed partial class DarkWsClient : IDarkWsClient {
         lock (_sync) {
             ThrowIfDisposed();
             _closed = true;
+            EndRequests();
             if (_cycle is { } cycle) {
                 _cycle = null;
                 cycle.Stopping = true;
@@ -523,6 +676,7 @@ public sealed partial class DarkWsClient : IDarkWsClient {
             }
 
             _closed = true;
+            EndRequests();
             cycle = _cycle;
             if (cycle is not null) {
                 _cycle = null;
@@ -611,6 +765,7 @@ public sealed partial class DarkWsClient : IDarkWsClient {
         CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
     private sealed class Cycle(CancellationToken disposalToken) {
+        internal CancellationTokenSource? Wake;
         internal readonly CancellationTokenSource Stop = CancellationTokenSource.CreateLinkedTokenSource(disposalToken);
         internal TaskCompletionSource<Connection> Ready = NewCompletion<Connection>();
         internal Task Run = Task.CompletedTask;
@@ -628,12 +783,17 @@ public sealed partial class DarkWsClient : IDarkWsClient {
         internal readonly SemaphoreSlim SendGate = new(1, 1);
         internal readonly ConcurrentDictionary<string, Pending> Pending = new();
         internal readonly TaskCompletionSource<bool> PeerClosed = NewCompletion<bool>();
+        internal readonly TaskCompletionSource Detached = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource<bool>? Pong;
         internal Pending? Control;
         private readonly CancellationTokenSource _stop;
         internal readonly CancellationToken Token;
         private Exception? _failure;
+        private long _lastActivity = Stopwatch.GetTimestamp();
         internal Exception? Failure => Volatile.Read(ref _failure);
+        internal TimeSpan IdleTime => Stopwatch.GetElapsedTime(Volatile.Read(ref _lastActivity));
+
+        internal void RecordActivity() => Interlocked.Exchange(ref _lastActivity, Stopwatch.GetTimestamp());
 
         internal Connection(CancellationToken cycleToken) {
             _stop = CancellationTokenSource.CreateLinkedTokenSource(cycleToken);
@@ -665,6 +825,7 @@ public sealed partial class DarkWsClient : IDarkWsClient {
         }
 
         public void Dispose() {
+            Detached.TrySetResult();
             FailRequests(Failure ?? Closed());
             Stop();
             Socket.Dispose();

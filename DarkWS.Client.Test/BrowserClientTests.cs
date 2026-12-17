@@ -41,19 +41,13 @@ public sealed class BrowserClientTests {
         client.on("sessionRestoreFailed", (error, event) => {
           events.push(["sessionRestoreFailed", error.message, client.isCurrentSocket(event)]);
         });
-        const ready = new Promise(resolve => client.on("open", () => {
-          events.push(["open"]);
-          resolve();
-        }));
+        client.on("open", () => events.push(["open"]));
         try {
-          await assert.rejects(client.request("queued"), { message: "auth:failed" });
-          await ready;
-          assert.deepEqual(events, [["sessionRestoreFailed", "auth:failed", true], ["open"]]);
-          assert.equal(await client.request("anonymous"), 42);
-
           const closed = new Promise(resolve => client.on("close", resolve));
-          client.close();
+          await assert.rejects(client.request("queued"), { message: "auth:failed" });
           await closed;
+          assert.deepEqual(events, [["sessionRestoreFailed", "auth:failed", true]]);
+          await assert.rejects(client.request("anonymous"), { name: "ConnectionClosedError" });
           token = "valid";
           client.connect();
           const dropped = new Promise(resolve => client.on("close", resolve));
@@ -65,6 +59,39 @@ public sealed class BrowserClientTests {
           client.dispose();
         }
         """;
+
+    [Test]
+    public async Task BrowserAndDotNetRestoreAndLogoutUseTheSameSessionPolicy() {
+        await using var server = await TestServer.StartAsync(darkWs: true);
+        await using var client = new DarkWsClient(new DarkWsClientOptions {
+            Endpoint = server.Endpoint,
+            AuthenticationTokenProvider = _ => ValueTask.FromResult<string?>("valid")
+        });
+        Assert.That(await client.RequestWithOptionsAsync<int>("private:value", new() { TimeoutRetries = 1 }), Is.EqualTo(123));
+        await client.LogoutAsync();
+        await client.CloseAsync();
+        await client.ReconnectAsync();
+        await Assert.ThrowsAsync<DarkWsResponseException>(() => client.RequestAsync("private:value"));
+        await RunBrowserAsync("""
+            import assert from "node:assert/strict";
+            import DarkWs from "./index.js";
+            const client = new DarkWs({
+              host: process.argv[2], path: "/ws", secure: false,
+              authenticationToken: () => "valid",
+            });
+            try {
+              await client.connectAsync();
+              assert.equal(await client.request("private:value", undefined, { requireData: true }), 123);
+              await client.logout();
+              await client.closeAsync();
+              client.reconnect();
+              await assert.rejects(client.request("private:value"), { name: "ErrorResponse" });
+              assert.equal(client.pendingRequestCount, 0);
+            } finally {
+              client.dispose();
+            }
+            """, server);
+    }
 
     [Test]
     public async Task BrowserClientSpeaksTheServerProtocol() {
@@ -94,9 +121,6 @@ public sealed class BrowserClientTests {
             Assert.That(await TestServer.ReadAsync(rejected), Is.EqualTo("auth:expired"));
             await TestServer.SendAsync(rejected, "auth:failed");
             if (browser) {
-                var anonymous = await TestServer.RequestAsync(rejected);
-                Assert.That(anonymous.GetProperty("action").GetString(), Is.EqualTo("anonymous"));
-                await TestServer.ReplyAsync(rejected, anonymous);
                 Assert.That(await TestServer.ReadAsync(rejected), Is.EqualTo("close"));
                 await rejected.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
                 server.FinishConnection(rejected);

@@ -14,8 +14,20 @@ public sealed class DarkWsClientOptions {
     /// <summary>Maximum send queue and write duration. Default: 30 seconds.</summary>
     public TimeSpan SendTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>Response timeout after sending. Default: five minutes; InfiniteTimeSpan disables expiry.</summary>
-    public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromMinutes(5);
+    /// <summary>Response timeout after sending. Default: 60 seconds. InfiniteTimeSpan disables expiry.</summary>
+    public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>Reply deadline for authentication and logout. Default: 30 seconds. Set null to inherit RequestTimeout.</summary>
+    public TimeSpan? ControlTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Defaults evaluated once per application request, before sending.</summary>
+    public Func<string, DarkWsRequestOptions?>? RequestOptions { get; set; }
+
+    /// <summary>Additional query parameters evaluated for each connection. Values are URL encoded.</summary>
+    public Func<IReadOnlyDictionary<string, string>>? Query { get; set; }
+
+    /// <summary>Initial reconnect delay before jitter and exponential backoff, capped at 30 seconds.</summary>
+    public TimeSpan ReconnectTimeout { get; set; } = TimeSpan.FromSeconds(1);
 
     /// <summary>Maximum graceful close duration. Default: five seconds.</summary>
     public TimeSpan CloseTimeout { get; set; } = TimeSpan.FromSeconds(5);
@@ -23,7 +35,7 @@ public sealed class DarkWsClientOptions {
     /// <summary>Whether transport failures trigger reconnect. Default: true.</summary>
     public bool Reconnect { get; set; } = true;
 
-    /// <summary>Interval before sending a text ping. Default: 30 seconds.</summary>
+    /// <summary>Idle time before sending a text ping, restarted by sent or received data. Default: 30 seconds.</summary>
     public TimeSpan PingInterval { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>Maximum pong wait after writing a ping. Default: 30 seconds.</summary>
@@ -54,6 +66,10 @@ public sealed class DarkWsClientOptions {
 
         ValidateTimeout(ConnectionTimeout, nameof(ConnectionTimeout));
         ValidateTimeout(SendTimeout, nameof(SendTimeout));
+        ValidateTimeout(ReconnectTimeout, nameof(ReconnectTimeout));
+        if (ControlTimeout is { } control && control != Timeout.InfiniteTimeSpan) {
+            ValidateTimeout(control, nameof(ControlTimeout));
+        }
         if (RequestTimeout != Timeout.InfiniteTimeSpan) {
             ValidateTimeout(RequestTimeout, nameof(RequestTimeout));
         }
@@ -70,9 +86,24 @@ public sealed class DarkWsClientOptions {
         return copy;
     }
 
-    private static void ValidateTimeout(TimeSpan value, string name) {
+    internal static void ValidateTimeout(TimeSpan value, string name) {
         if (value.TotalMilliseconds is < 1 or > uint.MaxValue - 1) {
             throw new ArgumentOutOfRangeException(name, "Timeout must be between 1 and 4294967294 milliseconds.");
         }
     }
+}
+
+/// <summary>Per-call overrides. Null fields inherit action defaults. Only retry idempotent operations.</summary>
+public sealed class DarkWsRequestOptions {
+    /// <summary>Reply timeout for each attempt, or Timeout.InfiniteTimeSpan to disable it.</summary>
+    public TimeSpan? Timeout { get; init; }
+
+    /// <summary>Additional attempts after connection loss or connection wait timeout. Default zero.</summary>
+    public int? ConnectionClosedRetries { get; init; }
+
+    /// <summary>Additional attempts after a reply timeout. Default zero.</summary>
+    public int? TimeoutRetries { get; init; }
+
+    /// <summary>Maximum random delay before a retry. Default zero.</summary>
+    public TimeSpan? RetryJitter { get; init; }
 }

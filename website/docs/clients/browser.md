@@ -62,22 +62,50 @@ try {
 }
 ```
 
-A response counts as an error whenever it has a string `error` field, even an empty
-string. A correlated response with a non-string `error` rejects with `TypeError`
-and releases its request slot. Invalid envelopes and broadcasts are ignored;
-broadcasts require a non-empty string `action` and no `error`. The SDK does not
-validate the application-specific shape of `data`.
+A string `error` field, including an empty string, signals a server error.
+By default, malformed JSON, invalid envelopes and non-string errors stop the
+connection and emit `clientError`. Set `strictProtocol: false` to ignore invalid
+text messages and reject only the affected request for a non-string error.
+The client does not validate the application-specific shape of `data`.
+
+### Cancellation and ordered callbacks
+
+```ts
+const controller = new AbortController();
+const item = await client.request<Item>("item:read", { id: 42 }, {
+  signal: controller.signal, requireData: true,
+  timeout: 5000, retry: { connectionClosed: 1, timeout: 1, jitter: 250 },
+});
+const off = client.onActionAsync<Item>("item:changed", async (item, signal) => {
+  await updateView(item, signal);
+});
+```
+
+Call `controller.abort()` to stop waiting during connection, sending, reply or
+retry delay. This cannot undo work already accepted by the server.
+`requireData` rejects missing response data and accepts explicit null.
+`connectAsync(signal)`, `authenticate(token, signal)`, `logout(signal)` and
+`send(data, jsonify, signal)` also support cancellation. Cancelling a sent
+authentication command discards its socket because replies have no id.
+
+`onActionAsync` runs callbacks in order and lets them await requests. On disconnect
+the signal aborts and queued broadcasts are discarded. Callback failures emit
+`clientError`. Queue overflow and oversized messages stop the client until
+explicit reconnect. The browser has already assembled the message at this point.
 
 ### Timeouts
 
-Waiting for a request has two phases:
+Each attempt has separate deadlines.
 
 - `waitConnectionTimeout` (30 s) bounds waiting for an open socket.
+- `sendTimeout` (30 s) bounds waiting for earlier buffered writes to drain.
 - `requestTimeout` (60 s) bounds waiting for the reply and starts after sending.
   Raise it per action through `requestOptions` for actions that legitimately take longer.
 
-A call can take up to the sum of both. `requestTimeout: 0` disables reply expiry: the
-request stays pending until a reply, disconnect, or disposal.
+A retry starts new deadlines. `requestTimeout: 0` disables reply expiry.
+`closeAsync(code)` waits up to `closeTimeout` for the native close event.
+A send queue or close timeout raises a `TimeoutError` DOMException. Browser
+WebSockets cannot confirm delivery or forcibly terminate a closing socket.
 
 Override the reply timeout per call with a number or an options object:
 
@@ -161,7 +189,8 @@ Subscriptions survive reconnects.
 | Event | Arguments | When |
 | --- | --- | --- |
 | `open` | `Event` | The socket is ready, after automatic authentication if configured |
-| `sessionRestoreFailed` | `Error`, `Event` | Automatic authentication failed; fires before `open` |
+| `sessionRestoreFailed` | `Error`, `Event` | Automatic authentication failed |
+| `clientError` | `Error` | Async subscriber, broadcast conversion, protocol or limit failure |
 | `close` | `CloseEvent` | A socket closed |
 | `error` | `Event` | A socket error |
 | `message` | `unknown`, `MessageEvent` | Any broadcast, as the full `{ id: "@", action, data }` envelope |
@@ -179,6 +208,10 @@ client.on("close", event => {
 ```
 
 ## Authentication
+
+Messages from a replaced socket, or after `close()` / `dispose()`, are ignored.
+Late replies cannot confirm commands on the new connection, and stale broadcasts
+do not reach `message` or `onAction` subscribers.
 
 ### Manual
 
@@ -208,29 +241,24 @@ const client = new DarkWs({
 });
 ```
 
-The returned token is sent as `auth:<token>`, and queued and new requests are held
-until `auth:success`, so no request made during a reconnect reaches the server
-before authentication. `open` fires after that exchange. Returning no token connects
-anonymously.
+Once `logout()` acquires a request slot it disables the token provider, even if
+the acknowledgement is lost. A subsequent successful `authenticate(token)`
+enables it again. Keep the provider's source current and clear credentials
+in cookies and URLs separately.
 
-If the server replies `auth:failed` or the provider throws, held requests reject with
-that error, `sessionRestoreFailed(error, event)` fires, and the client continues
-anonymously. Close in the listener if anonymous use is not acceptable:
+With a token provider, the client sends `auth:<token>` and holds requests until
+`auth:success`. The `open` event then signals readiness. The `connected` getter
+only reports the underlying socket state.
 
-```ts
-client.on("sessionRestoreFailed", (error, event) => {
-  if (client.isCurrentSocket(event)) client.close();
-  redirectToLogin();
-});
-```
+By default, missing credentials, a provider exception or `auth:failed` reject
+waiting calls, emit `sessionRestoreFailed` and close the socket without `open`.
+This applies on the first connection and after a reconnect. Correct the token
+source and call `connect()` to try again.
 
-`sessionRestoreFailed` also fires on the first connection. It does not fire for
-manual `authenticate()`, success, an intentionally empty token, or a socket that has
-already closed. Calling `authenticate()` from an `open` listener does **not** give
-this ordering: requests queued during reconnect can reach the server first.
-
-`open` and `connected` report the transport; they do not prove the session was
-restored.
+Set `requireAuthentication: false` to allow anonymous use. A missing token then
+skips authentication. A provider exception or rejection still fails waiting calls
+and emits `sessionRestoreFailed`, but subsequent calls can use the open socket.
+Without a provider, the client skips automatic authentication.
 
 ### Tokens in the URL
 
@@ -258,7 +286,7 @@ clean and use `authenticationToken`. After logout, clear whatever source `query`
 State getters: `connected`, `closing`, `closed`, `pendingRequestCount`.
 
 - After an unexpected close the client reconnects with exponential backoff and
-  jitter, starting from `reconnectTimeout` (5 s) and capped at 30 s.
+  jitter, starting from `reconnectTimeout` (1 s) and capped at 30 s.
 - With `reconnect: false` there is no background retry, but the next request or
   `send()` opens a new socket.
 - After an explicit `close()`, call `connect()` before using the client again.
@@ -273,13 +301,12 @@ immediately. The native `close` event can arrive later.
 
 ### Heartbeat
 
-The client sends text `ping` every `pingInterval` (30 s). Any incoming frame, not only
-`pong`, proves the socket alive, because on a slow link the `pong` can wait behind
-large queued messages. If no frame arrives within `pongTimeout` (30 s, `0` disables
-it) after a ping, the socket is treated as dead: its requests
-fail and the client reconnects. This detects half-open connections that TCP would
-notice only much later. The .NET 8 server relies on this traffic to keep idle
-connections open.
+The client sends text `ping` after `pingInterval` (30 s) without activity. Every
+successfully sent message and every incoming message restarts this interval,
+including authentication messages and `pong`. After a ping, only a text `pong`
+satisfies the heartbeat by default. If none arrives within `pongTimeout` (30 s),
+the client drops the connection. Set `requirePong: false` to accept any inbound
+frame as proof of liveness, or `pongTimeout: 0` to disable the deadline.
 
 ### Connection gates
 
@@ -292,7 +319,7 @@ connections open.
 
 Omitted options and explicit `undefined` use the same defaults. Timer values must
 be finite and between 0 and 2147483647 ms; `pingInterval` (or `pingTimeout`) must be
-greater than 0. Zero disables the request, control, and PONG deadlines;
+greater than 0. Zero disables the request, send, control, and PONG deadlines;
 `reconnect: false` disables automatic reconnect. Zero connection-wait and reconnect
 delays mean an immediate deadline or retry, respectively.
 
@@ -303,15 +330,23 @@ delays mean an immediate deadline or retry, respectively.
 | `host` | `location.host` | Host and port |
 | `query` | none | Object or function returning URL query parameters |
 | `authenticationToken` | none | Token provider for automatic authentication |
+| `requireAuthentication` | `true` with a provider | Stop on automatic restoration failure or a missing provider token |
+| `strictProtocol` | `true` | Stop on invalid envelopes, binary messages or malformed JSON |
+| `requirePong` | `true` | Require an explicit heartbeat reply |
+| `maxMessageSizeBytes` | 1048576 | Maximum incoming UTF-8 bytes, zero disables the limit |
+| `notificationQueueCapacity` | 256 | Waiting broadcasts for async handlers |
+| `encodeData` / `decodeData` | none | Convert outgoing JSON data and incoming success or broadcast data, leaving protocol fields alone |
+| `sendTimeout` | 30000 | Wait for the browser send buffer to drain before writing. Zero disables the wait |
+| `closeTimeout` | 5000 | Maximum wait for the close event in `closeAsync` |
 | `requestTimeout` | 60000 | Reply deadline in ms; `0` disables it |
 | `requestOptions` | none | Default request options per action |
 | `maxPendingRequests` | 256 | Pending request and command limit |
 | `controlTimeout` | 30000 | Reply deadline for `authenticate()` and `logout()`; `0` disables it |
 | `waitConnectionTimeout` | 30000 | Wait for an open socket, in ms |
 | `reconnect` | `true` | Reconnect in the background after a drop |
-| `reconnectTimeout` | 5000 | Base reconnect delay in ms |
+| `reconnectTimeout` | 1000 | Base reconnect delay in ms |
 | `reconnectOnVisible` | `false` | Skip backoff when the tab becomes visible |
-| `pingInterval` | 30000 | Heartbeat interval in ms (`pingTimeout` is a deprecated alias) |
+| `pingInterval` | 30000 | Idle time before a heartbeat in ms (`pingTimeout` is a deprecated alias) |
 | `pongTimeout` | 30000 | Heartbeat reply deadline in ms; `0` disables it |
 | `canConnect` | none | Gate checked before connecting |
 | `beforeConnect` | none | Async hook awaited before connecting |

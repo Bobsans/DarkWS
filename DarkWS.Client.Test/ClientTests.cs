@@ -27,6 +27,28 @@ public sealed class ClientTests {
     }
 
     [Test]
+    public void ClientDefaultsMatchTheBrowserContract() {
+        var options = new DarkWsClientOptions();
+        Assert.Multiple(() => {
+            Assert.That(options.RequestTimeout, Is.EqualTo(TimeSpan.FromSeconds(60)));
+            Assert.That(options.ConnectionTimeout, Is.EqualTo(TimeSpan.FromSeconds(30)));
+            Assert.That(options.SendTimeout, Is.EqualTo(TimeSpan.FromSeconds(30)));
+            Assert.That(options.ControlTimeout, Is.EqualTo(TimeSpan.FromSeconds(30)));
+            Assert.That(options.PingInterval, Is.EqualTo(TimeSpan.FromSeconds(30)));
+            Assert.That(options.PongTimeout, Is.EqualTo(TimeSpan.FromSeconds(30)));
+            Assert.That(options.CloseTimeout, Is.EqualTo(TimeSpan.FromSeconds(5)));
+            Assert.That(options.ReconnectTimeout, Is.EqualTo(TimeSpan.FromSeconds(1)));
+            Assert.That(options.Reconnect, Is.True);
+            Assert.That(options.MaxMessageSizeBytes, Is.EqualTo(1024 * 1024));
+            Assert.That(options.MaxPendingRequests, Is.EqualTo(256));
+            Assert.That(options.NotificationQueueCapacity, Is.EqualTo(256));
+            Assert.That(options.RequestOptions, Is.Null);
+        });
+        options.RequestTimeout = TimeSpan.FromSeconds(2);
+        Assert.That(options.ControlTimeout, Is.EqualTo(TimeSpan.FromSeconds(30)));
+    }
+
+    [Test]
     public async Task RealServerSupportsDirectAndDiClients() {
         await using var server = await TestServer.StartAsync(darkWs: true);
         await using var client = new DarkWsClient(server.Endpoint);
@@ -210,6 +232,166 @@ public sealed class ClientTests {
     }
 
     [Test]
+    public async Task RequestPoliciesMergeOnceAndKeepOneSlotAcrossAttempts() {
+        await using var server = await TestServer.StartAsync();
+        var evaluations = 0;
+        await using IDarkWsClient client = Client(server, options => {
+            options.MaxPendingRequests = 1;
+            options.RequestOptions = action => {
+                evaluations++;
+                Assert.That(action, Is.EqualTo("read"));
+                return new DarkWsRequestOptions {
+                    Timeout = TimeSpan.FromMinutes(1), TimeoutRetries = 1, RetryJitter = TimeSpan.FromMilliseconds(5)
+                };
+            };
+        });
+        var result = client.RequestWithOptionsAsync<int>("read", new() { Timeout = TimeSpan.FromMilliseconds(250) }, null);
+        var socket = await server.AcceptAsync();
+        var first = await TestServer.RequestAsync(socket);
+        Assert.That(first.GetProperty("data").ValueKind, Is.EqualTo(JsonValueKind.Null));
+        var second = await TestServer.RequestAsync(socket);
+        Assert.That(second.GetProperty("id").GetString(), Is.Not.EqualTo(first.GetProperty("id").GetString()));
+        Assert.That(client.PendingRequestCount, Is.EqualTo(1));
+        await Assert.ThrowsAsync<DarkWsClientLimitException>(() => client.RequestAsync("another"));
+        await TestServer.ReplyAsync(socket, first, "\"data\":0");
+        await TestServer.ReplyAsync(socket, second);
+        Assert.That(await result, Is.EqualTo(42));
+        Assert.That(evaluations, Is.EqualTo(1));
+        Assert.That(client.PendingRequestCount, Is.Zero);
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ExplicitRetrySurvivesTransportLossAndRefreshesQuery(bool reconnect) {
+        await using var server = await TestServer.StartAsync();
+        var query = 0;
+        await using var client = Client(server, options => {
+            options.Endpoint = new Uri(server.Endpoint + "?fixed=1");
+            options.Reconnect = reconnect;
+            options.ReconnectTimeout = TimeSpan.FromSeconds(30);
+            options.Query = () => new Dictionary<string, string> { ["a b"] = $"x&{++query}" };
+            options.RequestOptions = _ => new DarkWsRequestOptions { ConnectionClosedRetries = 1 };
+        });
+        var waiting = Completion<bool>();
+        client.StateChanged += (_, change) => {
+            if (change.State == DarkWsClientState.Reconnecting) {
+                waiting.TrySetResult(true);
+            }
+        };
+        var result = client.RequestAsync<int>("read");
+        var first = await server.AcceptAsync();
+        var request = await TestServer.RequestAsync(first);
+        await first.CloseOutputAsync(WebSocketCloseStatus.EndpointUnavailable, "", CancellationToken.None);
+        if (reconnect) {
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await client.ReconnectAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        var next = await server.AcceptAsync();
+        var retry = await TestServer.RequestAsync(next);
+        Assert.That(retry.GetProperty("id").GetString(), Is.Not.EqualTo(request.GetProperty("id").GetString()));
+        Assert.That(retry.TryGetProperty("data", out _), Is.False);
+        await TestServer.ReplyAsync(next, retry);
+        Assert.That(await result, Is.EqualTo(42));
+        await client.ReconnectAsync();
+        Assert.That(server.Queries.ToArray(), Is.EqualTo(new[] { "?fixed=1&a%20b=x%261", "?fixed=1&a%20b=x%262" }));
+    }
+
+    [Test]
+    public async Task ReconnectReplacesOpeningAttemptWithoutLosingWaiters() {
+        await using var server = await TestServer.StartAsync();
+        var started = Completion<bool>();
+        await using var client = Client(server, options => {
+            options.ConfigureWebSocketOptionsAsync = async (_, token) => {
+                if (started.TrySetResult(true)) {
+                    await Task.Delay(Timeout.Infinite, token);
+                }
+            };
+        });
+        var pending = client.RequestWithOptionsAsync("read", new());
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await client.ReconnectAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        var socket = await server.AcceptAsync();
+        await TestServer.ReplyAsync(socket, await TestServer.RequestAsync(socket), "");
+        await pending;
+    }
+
+    [Test]
+    public async Task CloseAndServerErrorsNeverReplayRequests() {
+        await using var server = await TestServer.StartAsync();
+        await using var client = Client(server);
+        var options = new DarkWsRequestOptions { ConnectionClosedRetries = 2, TimeoutRetries = 2 };
+        var rejected = client.RequestWithOptionsAsync<int>("read", options);
+        var first = await server.AcceptAsync();
+        await TestServer.ReplyAsync(first, await TestServer.RequestAsync(first), "\"error\":\"denied\"");
+        await Assert.ThrowsAsync<DarkWsResponseException>(() => rejected);
+        var interrupted = client.RequestWithOptionsAsync("read", options, 123);
+        await TestServer.RequestAsync(first);
+        await client.CloseAsync();
+        await client.ConnectAsync();
+        await Assert.ThrowsAsync<DarkWsConnectionException>(() => interrupted);
+        var second = await server.AcceptAsync();
+        await client.SendAsync("plain", jsonify: false);
+        await client.SendAsync(new { Value = 17 });
+        Assert.That(await TestServer.ReadAsync(second), Is.EqualTo("plain"));
+        Assert.That(await TestServer.ReadAsync(second), Is.EqualTo("{\"value\":17}"));
+        Assert.That(client.PendingRequestCount, Is.Zero);
+    }
+
+    [Test]
+    public async Task SerializationFailuresDoNotConsumeTransportRetries() {
+        await using var server = await TestServer.StartAsync();
+        await using var client = Client(server);
+        var options = new DarkWsRequestOptions { ConnectionClosedRetries = 1 };
+        var payload = new FailingPayload();
+        await Assert.ThrowsAsync<DarkWsConnectionException>(() => client.RequestWithOptionsAsync("read", options, payload));
+        Assert.That(payload.Attempts, Is.EqualTo(1));
+        Assert.That(client.PendingRequestCount, Is.Zero);
+        Assert.That(server.Connections, Is.Zero);
+    }
+
+    private sealed class FailingPayload {
+        internal int Attempts;
+        public int Value {
+            get {
+                Attempts++;
+                throw new DarkWsConnectionException("Application error");
+            }
+        }
+    }
+
+    [Test]
+    public async Task InvalidPolicyAndPermanentFailuresDoNotStartRetries() {
+        await using var server = await TestServer.StartAsync();
+        await using var client = Client(server, options => {
+            options.Query = () => throw new InvalidOperationException("private");
+            options.RequestOptions = _ => new DarkWsRequestOptions { ConnectionClosedRetries = 1 };
+        });
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.RequestWithOptionsAsync("x", new() { TimeoutRetries = -1 }));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.RequestWithOptionsAsync("x", new() { Timeout = TimeSpan.Zero }));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.RequestWithOptionsAsync("x", new() { RetryJitter = TimeSpan.FromSeconds(-1) }));
+        var error = await Assert.ThrowsAsync<DarkWsConnectionException>(() => client.RequestAsync("x"));
+        Assert.That(error!.Message, Does.Not.Contain("private"));
+        Assert.That(server.Connections, Is.Zero);
+        Assert.That(client.PendingRequestCount, Is.Zero);
+    }
+
+    [Test]
+    public async Task ControlDeadlineIgnoresActionPolicies() {
+        await using var server = await TestServer.StartAsync();
+        await using var client = Client(server, options => {
+            options.ControlTimeout = TimeSpan.FromMilliseconds(100);
+            options.RequestOptions = _ => throw new InvalidOperationException();
+        });
+        var pending = client.AuthenticateAsync("token");
+        var socket = await server.AcceptAsync();
+        Assert.That(await TestServer.ReadAsync(socket), Is.EqualTo("auth:token"));
+        var error = await Assert.ThrowsAsync<DarkWsTimeoutException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.That(error!.Stage, Is.EqualTo(DarkWsTimeoutStage.Response));
+        Assert.That(client.PendingRequestCount, Is.Zero);
+    }
+
+    [Test]
     public async Task AsyncSubscribersCanRequestAndFailuresAreIsolated() {
         await using var server = await TestServer.StartAsync(darkWs: true);
         await using var client = Client(server);
@@ -305,12 +487,14 @@ public sealed class ClientTests {
         Assert.That(await response, Is.EqualTo("Привет"));
     }
 
-    [Test]
-    public async Task HeartbeatWaitsForPongAndDetectsUnresponsivePeer() {
+    [TestCase("none")]
+    [TestCase("send")]
+    [TestCase("receive")]
+    public async Task HeartbeatWaitsForPongAndDetectsUnresponsivePeer(string activity) {
         await using var server = await TestServer.StartAsync();
         await using var client = Client(server, options => {
             options.PingInterval = TimeSpan.FromMilliseconds(40);
-            options.PongTimeout = TimeSpan.FromMilliseconds(80);
+            options.PongTimeout = TimeSpan.FromMilliseconds(200);
         });
         var error = Completion<Exception>();
         client.Error += (_, args) => error.TrySetResult(args.Exception);
@@ -319,7 +503,72 @@ public sealed class ClientTests {
         Assert.That(await TestServer.ReadAsync(socket), Is.EqualTo("ping"));
         await TestServer.SendAsync(socket, "pong");
         Assert.That(await TestServer.ReadAsync(socket), Is.EqualTo("ping"));
+        if (activity == "send") {
+            var request = client.RequestAsync("read");
+            await TestServer.RequestAsync(socket);
+            _ = request.ContinueWith(task => _ = task.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        } else if (activity == "receive") {
+            await TestServer.SendAsync(socket, "{\"id\":\"@\",\"action\":\"tick\"}");
+        }
+
         Assert.That(await error.Task.WaitAsync(TimeSpan.FromSeconds(5)), Is.TypeOf<DarkWsConnectionException>());
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task HeartbeatWaitsForIdleAfterTraffic(bool outgoing) {
+        await using var server = await TestServer.StartAsync();
+        await using var client = Client(server, options => options.PingInterval = TimeSpan.FromMilliseconds(600));
+        var notifications = Channel.CreateUnbounded<bool>();
+        using var subscription = client.On("tick", () => notifications.Writer.TryWrite(true));
+        await client.ConnectAsync();
+        var socket = await server.AcceptAsync();
+        var requests = new List<(Task Task, JsonElement Request)>();
+        for (var index = 0; index < 4; index++) {
+            await Task.Delay(200);
+            if (outgoing) {
+                var request = client.RequestAsync("read");
+                requests.Add((request, await TestServer.RequestAsync(socket)));
+            } else {
+                await TestServer.SendAsync(socket, "{\"id\":\"@\",\"action\":\"tick\"}");
+                await notifications.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+
+        var ping = TestServer.ReadAsync(socket);
+        await Task.Delay(350);
+        Assert.That(ping.IsCompleted, Is.False, "Traffic must restart the full idle interval.");
+        Assert.That(await ping, Is.EqualTo("ping"));
+        await TestServer.SendAsync(socket, "pong");
+        foreach (var (task, request) in requests) {
+            await TestServer.ReplyAsync(socket, request);
+            await task;
+        }
+    }
+
+    [Test]
+    public async Task QueuedHeartbeatRechecksActivityBeforeWriting() {
+        await using var server = await TestServer.StartAsync();
+        await using var client = Client(server, options => options.PingInterval = TimeSpan.FromMilliseconds(600));
+        var notification = Completion<bool>();
+        using var subscription = client.On("tick", () => notification.TrySetResult(true));
+        await client.ConnectAsync();
+        var socket = await server.AcceptAsync();
+        var gate = SendGate(client);
+        await gate.WaitAsync();
+        try {
+            await Task.Delay(800);
+            await TestServer.SendAsync(socket, "{\"id\":\"@\",\"action\":\"tick\"}");
+            await notification.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        } finally {
+            gate.Release();
+        }
+
+        var ping = TestServer.ReadAsync(socket);
+        await Task.Delay(350);
+        Assert.That(ping.IsCompleted, Is.False, "A queued ping must be skipped after new traffic.");
+        Assert.That(await ping, Is.EqualTo("ping"));
+        await TestServer.SendAsync(socket, "pong");
     }
 
     [TestCase(401)]
@@ -512,7 +761,10 @@ public sealed class ClientTests {
     [TestCase(true)]
     public async Task UnacknowledgedSystemCommandDiscardsConnection(bool cancel) {
         await using var server = await TestServer.StartAsync();
-        await using var client = Client(server, options => options.RequestTimeout = TimeSpan.FromMilliseconds(150));
+        await using var client = Client(server, options => {
+            options.RequestTimeout = TimeSpan.FromMilliseconds(150);
+            options.ControlTimeout = null;
+        });
         using var cancellation = new CancellationTokenSource();
         var auth = client.AuthenticateAsync("valid", cancellation.Token);
         var socket = await server.AcceptAsync();

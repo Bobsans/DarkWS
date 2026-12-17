@@ -6,6 +6,52 @@ include migration guidance before a release is published.
 
 ## [Unreleased]
 
+### Added
+
+- .NET client per-action and per-call reply deadlines and opt-in retries with
+  separate budgets for connection loss and reply timeout. Each attempt gets a
+  fresh id. Use retries only for idempotent actions. Added `PendingRequestCount`,
+  `SendAsync`, `ReconnectAsync`, dynamic query parameters, configurable reconnect
+  delay and a separate control deadline. Existing `IDarkWsClient` implementations
+  remain compatible. Implement the new members in test doubles before using them.
+- Browser client cancellation with `AbortSignal`, awaitable connect and close,
+  send queue deadlines, ordered asynchronous subscriptions, data conversion
+  hooks, message and queue limits, and configurable checks for session
+  restoration, protocol messages, response data and heartbeat replies.
+
+### Fixed
+
+- The browser client ignores queued messages from replaced sockets and after an
+  explicit close or disposal. Previously a late `auth:success`, `auth:failed`, or
+  `logout:success` could settle a command on the new connection, and stale
+  broadcasts could still reach subscribers. No configuration changes are required.
+
+### Changed
+
+- Both clients now default to a 60-second reply timeout and a separate 30-second
+  authentication and logout deadline. For the previous .NET behavior, set
+  `RequestTimeout = TimeSpan.FromMinutes(5)` and `ControlTimeout = null`.
+- Browser defaults now match .NET for reconnect backoff (1 second before jitter),
+  send queue wait (30 seconds), incoming messages (1 MiB), explicit pong replies,
+  protocol validation and token restoration. A missing or rejected token from a
+  configured provider stops the connection. For the previous browser behavior,
+  set `reconnectTimeout: 5000`, `sendTimeout: 0`, `maxMessageSizeBytes: 0`,
+  `requirePong: false`, `strictProtocol: false` and `requireAuthentication: false`.
+  Allow anonymous fallback only when the application supports it.
+
+- Browser `logout()` disables automatic token restoration until a subsequent
+  `authenticate(token)` succeeds, even if logout loses its reply. Applications
+  that previously logged in again by reconnecting should call `authenticate`
+  explicitly and update their token source. Clear URL and cookie credentials
+  separately. `pendingRequestCount` now counts occupied request slots, excluding
+  automatic restoration.
+
+- Browser and .NET clients send heartbeat pings only after `pingInterval` /
+  `PingInterval` without activity. Successfully sent messages and received data
+  restart the idle interval, including authentication and heartbeat replies.
+  Existing reply deadlines remain unchanged. No configuration migration is needed;
+  the interval now measures inactivity rather than a fixed ping cadence.
+
 ## [5.1.3] - 2026-11-03
 
 ### Added

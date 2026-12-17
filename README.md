@@ -90,7 +90,7 @@ using var subscription = client.On<Todo>("todo:added", Render);
   authorization, filters, and broadcasts, without a server or a socket.
 - **A protocol you can read.** Four JSON shapes and three text commands. Write a
   client for another platform in an afternoon.
-- **Small.** The browser client has zero dependencies and is about 6 KB gzipped.
+- **Small.** The browser client has zero runtime dependencies.
 
 ## Fast
 
@@ -110,8 +110,8 @@ Full numbers and methodology: [Performance](https://bobsans.github.io/DarkWS/per
 
 | | |
 | --- | --- |
-| .NET tests | 305, run on .NET 8, 9, and 10 |
-| Browser client tests | 161 |
+| .NET tests | Run on .NET 8, 9, and 10, including browser interoperability tests |
+| Browser client tests | Vitest with simulated timers and real-server tests through Node.js |
 | Line coverage | 93.2–100% per package, gated at 90% |
 | Branch coverage | 91.7–100% per package, gated at 80% |
 | Redis | Integration tests against real Redis, StackExchange.Redis 2.13 and 3.2 |

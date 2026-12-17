@@ -44,6 +44,8 @@ public sealed partial class DarkWsClient {
                     throw Closed(connection.Socket);
                 }
 
+                connection.RecordActivity();
+
                 if (result.MessageType != WebSocketMessageType.Text) {
                     throw new DarkWsProtocolException("Binary messages are not supported.", WebSocketCloseStatus.InvalidMessageType);
                 }
@@ -119,10 +121,18 @@ public sealed partial class DarkWsClient {
     private async Task HeartbeatAsync(Connection connection) {
         try {
             while (true) {
-                await Task.Delay(_options.PingInterval, connection.Token).ConfigureAwait(false);
+                var remaining = _options.PingInterval - connection.IdleTime;
+                if (remaining > TimeSpan.Zero) {
+                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Ceiling(remaining.TotalMilliseconds)), connection.Token).ConfigureAwait(false);
+                    continue;
+                }
+
                 var pong = NewCompletion<bool>();
                 Volatile.Write(ref connection.Pong, pong);
-                await SendAsync(connection, "ping"u8.ToArray(), connection.Token).ConfigureAwait(false);
+                if (!await SendAsync(connection, "ping"u8.ToArray(), connection.Token, onlyWhenIdle: true).ConfigureAwait(false)) {
+                    Volatile.Write(ref connection.Pong, null);
+                    continue;
+                }
                 try {
                     await pong.Task.WaitAsync(_options.PongTimeout, connection.Token).ConfigureAwait(false);
                 } catch (TimeoutException) {

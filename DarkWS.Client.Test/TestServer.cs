@@ -24,6 +24,7 @@ internal sealed class TestServer : IAsyncDisposable {
     private readonly Channel<WebSocket> _accepted = Channel.CreateUnbounded<WebSocket>();
     internal Uri Endpoint { get; private set; } = null!;
     internal int Connections;
+    internal readonly ConcurrentQueue<string> Queries = new();
     private TestServer(WebApplication app) => _app = app;
 
     internal static async Task<TestServer> StartAsync(bool darkWs = false, int? httpStatus = null) {
@@ -39,6 +40,7 @@ internal sealed class TestServer : IAsyncDisposable {
         app.UseWebSockets();
         app.Use(async (context, next) => {
             Interlocked.Increment(ref server.Connections);
+            server.Queries.Enqueue(context.Request.QueryString.Value ?? "");
             await next(context);
         });
         if (darkWs) {

@@ -32,6 +32,18 @@ public sealed record SumResult(int Value);
 The first request connects. Server errors throw `DarkWsResponseException` with the
 error `Code`. One client owns one server session.
 
+The default reply timeout is 60 seconds. Authentication and logout have a separate
+30-second deadline. Set `ControlTimeout = null` to inherit `RequestTimeout`.
+
+Use `RequestWithOptionsAsync<T>` for one call or `DarkWsClientOptions.RequestOptions`
+for action defaults. Retries are disabled by default. Only enable them for
+idempotent operations because a server may have completed an earlier attempt.
+
+```csharp
+var value = await client.RequestWithOptionsAsync<int>("counter:read",
+    new DarkWsRequestOptions { Timeout = TimeSpan.FromSeconds(5), ConnectionClosedRetries = 1 });
+```
+
 ## Documentation
 
 - [.NET client](https://bobsans.github.io/DarkWS/clients/dotnet): requests,

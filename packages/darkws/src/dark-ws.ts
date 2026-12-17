@@ -1,11 +1,12 @@
 export interface DarkWsEvents {
   open: [Event];
-  /** Automatic authentication failed on an open socket, before the anonymous-ready open event. */
+  /** Automatic authentication failed. The socket closes unless anonymous fallback is enabled. */
   sessionRestoreFailed: [Error, Event];
   close: [CloseEvent];
   error: [Event];
   message: [unknown, MessageEvent];
   send: [unknown];
+  clientError: [Error];
 }
 
 export interface DarkWsOptions {
@@ -16,7 +17,24 @@ export interface DarkWsOptions {
   canConnect?: () => boolean;
   beforeConnect?: () => Promise<unknown>;
   authenticationToken?: () => string | null | undefined | Promise<string | null | undefined>;
+  /** Stop if the configured provider fails or has no token. Defaults to true with a provider. */
+  requireAuthentication?: boolean;
+  /** Reject malformed frames and stop reconnecting until an explicit connect(). Default true. */
+  strictProtocol?: boolean;
+  /** Only a text pong satisfies an outstanding heartbeat. Default true. */
+  requirePong?: boolean;
+  /** UTF-8 bytes per incoming text message. Default 1 MiB. Zero disables the limit. */
+  maxMessageSizeBytes?: number;
+  /** Waiting broadcasts for onActionAsync, excluding the callback in progress. Default 256. */
+  notificationQueueCapacity?: number;
+  /** Convert application data without changing protocol identifiers or control messages. */
+  encodeData?: (data: unknown) => unknown;
+  decodeData?: (data: unknown) => unknown;
   requestTimeout?: number;
+  /** Wait for previous browser writes to drain before sending. Default 30000 ms. Zero disables it. */
+  sendTimeout?: number;
+  /** Maximum wait for the browser close event in closeAsync. Default 5000 ms. */
+  closeTimeout?: number;
   /** Maximum pending request/authenticate/logout calls, including waits and retries. Default 256; positive safe integer. */
   maxPendingRequests?: number;
   /** Default options per action; explicit request options override them field by field. Not used by authenticate/logout. */
@@ -24,11 +42,13 @@ export interface DarkWsOptions {
   /** Reply timeout for authentication and logout, including session restore. Default 30000 ms; 0 disables it. */
   controlTimeout?: number;
   reconnect?: boolean;
+  /** Initial reconnect delay before jitter and exponential backoff. Default 1000 ms. */
   reconnectTimeout?: number;
   /** Retry a pending automatic reconnect immediately when the document becomes visible. Default false. */
   reconnectOnVisible?: boolean;
+  /** Idle time in milliseconds before sending a ping; sent and received messages restart it. */
   pingInterval?: number;
-  /** @deprecated Use `pingInterval`: this value is the interval between pings, not a timeout. */
+  /** @deprecated Use `pingInterval`: this value is the idle interval before a ping, not a reply timeout. */
   pingTimeout?: number;
   pongTimeout?: number;
   waitConnectionTimeout?: number;
@@ -56,6 +76,10 @@ export interface DarkWsRetryOptions {
 }
 
 export interface DarkWsRequestOptions {
+  /** Cancel this operation locally, including connection waits and retry delays. */
+  signal?: AbortSignal;
+  /** Reject a successful response with no data field. Explicit null is accepted. */
+  requireData?: boolean;
   /** Reply timeout per attempt, 0 to 2147483647 ms. Defaults to requestTimeout; 0 disables it. */
   timeout?: number;
   retry?: DarkWsRetryOptions;
@@ -69,6 +93,9 @@ interface ResponseMessage {
 }
 
 interface RequestResolver {
+  signal?: AbortSignal;
+  removeAbort?: () => void;
+  requireData?: boolean;
   request: DarkWsRequest;
   sent: boolean;
   control?: boolean;
@@ -82,6 +109,13 @@ interface ConnectionWaiter {
   resolve: (socket: WebSocket) => void;
   reject: (error: Error) => void;
   timeout: ReturnType<typeof setTimeout>;
+}
+
+type AsyncHandler = (data: unknown, signal: AbortSignal) => Promise<void>;
+interface Notification {
+  action: string;
+  handlers: AsyncHandler[];
+  data: unknown;
 }
 
 export class ErrorResponse<TData = unknown> extends Error {
@@ -125,6 +159,7 @@ export default class DarkWs {
     sessionRestoreFailed: [],
     close: [],
     error: [],
+    clientError: [],
     message: [],
     send: [],
   };
@@ -138,7 +173,9 @@ export default class DarkWs {
   private pendingOperations = 0;
   private readonly options: Required<Pick<DarkWsOptions,
     "reconnect" | "reconnectTimeout" | "requestTimeout" | "controlTimeout" | "pongTimeout" |
-    "waitConnectionTimeout" | "maxPendingRequests" | "debug">> & DarkWsOptions;
+    "waitConnectionTimeout" | "maxPendingRequests" | "sendTimeout" | "closeTimeout" |
+    "maxMessageSizeBytes" | "notificationQueueCapacity" | "requireAuthentication" |
+    "requirePong" | "strictProtocol" | "debug">> & DarkWsOptions;
   private readonly pingInterval: number;
   private socket?: WebSocket;
   private reconnectAttempts = 0;
@@ -147,6 +184,11 @@ export default class DarkWs {
   private pongTimer?: ReturnType<typeof setTimeout>;
   private connecting = false;
   private ready = false;
+  private automaticAuthentication = true;
+  private authenticationVersion = 0;
+  private readonly asyncHandlers = new Map<string, Set<AsyncHandler>>();
+  private readonly notifications: Notification[] = [];
+  private delivery?: AbortController;
   private closedByClient = false;
   private disposed = false;
   private readonly visibilityDocument?: Document;
@@ -161,10 +203,16 @@ export default class DarkWs {
     this.options = {
       ...options,
       reconnect: options.reconnect ?? true,
-      reconnectTimeout: options.reconnectTimeout ?? 5000,
+      reconnectTimeout: options.reconnectTimeout ?? 1000,
       reconnectOnVisible: options.reconnectOnVisible ?? false,
-      // A minute clears slow legitimate actions; a lost reply must not leave a screen empty for longer.
       requestTimeout: options.requestTimeout ?? 60000,
+      sendTimeout: options.sendTimeout ?? 30000,
+      closeTimeout: options.closeTimeout ?? 5000,
+      requireAuthentication: options.requireAuthentication ?? Boolean(options.authenticationToken),
+      strictProtocol: options.strictProtocol ?? true,
+      requirePong: options.requirePong ?? true,
+      maxMessageSizeBytes: options.maxMessageSizeBytes ?? 1024 * 1024,
+      notificationQueueCapacity: options.notificationQueueCapacity ?? 256,
       pongTimeout: options.pongTimeout ?? 30000,
       waitConnectionTimeout: options.waitConnectionTimeout ?? 30000,
       debug: options.debug ?? false,
@@ -175,7 +223,14 @@ export default class DarkWs {
       throw new RangeError("maxPendingRequests must be a positive safe integer");
     }
     this.pingInterval = options.pingInterval ?? options.pingTimeout ?? 30000;
-    for (const key of ["reconnectTimeout", "requestTimeout", "controlTimeout", "pongTimeout", "waitConnectionTimeout"] as const) {
+    if (this.options.requireAuthentication && !options.authenticationToken) {
+      throw new TypeError("requireAuthentication needs an authenticationToken provider");
+    }
+    const { notificationQueueCapacity: capacity, maxMessageSizeBytes: bytes } = this.options;
+    if (!Number.isSafeInteger(capacity) || capacity < 1 || !Number.isSafeInteger(bytes) || bytes < 0) {
+      throw new RangeError("Invalid notification queue capacity or message size limit");
+    }
+    for (const key of ["reconnectTimeout", "requestTimeout", "controlTimeout", "pongTimeout", "waitConnectionTimeout", "sendTimeout", "closeTimeout"] as const) {
       const value = this.options[key];
       if (!Number.isFinite(value) || value < 0 || value > 2147483647) {
         throw new RangeError(`${key} must be between 0 and 2147483647 ms`);
@@ -203,7 +258,14 @@ export default class DarkWs {
   }
 
   public get pendingRequestCount(): number {
-    return this.requests.size + this.retryTimers.size;
+    return this.pendingOperations;
+  }
+
+  /** Wait for session readiness without cancelling other callers when the signal aborts. */
+  public async connectAsync(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    this.connect();
+    await this.waitForConnection(signal);
   }
 
   /** Whether the native event belongs to the currently assigned socket, regardless of its ready state. */
@@ -275,10 +337,65 @@ export default class DarkWs {
     });
   }
 
-  public async send<T>(data: T, jsonify = true): Promise<void> {
-    const socket = await this.waitForConnection();
+  /** Run async callbacks in arrival order, outside the response path. */
+  public onActionAsync<TData = unknown>(action: string, callback: (data: TData, signal: AbortSignal) => Promise<void>): () => void {
+    const handler: AsyncHandler = (data, signal) => callback(data as TData, signal);
+    const handlers = this.asyncHandlers.get(action) ?? new Set<AsyncHandler>();
+    handlers.add(handler);
+    this.asyncHandlers.set(action, handlers);
+    return () => {
+      if (handlers.delete(handler) && !handlers.size) this.asyncHandlers.delete(action);
+    };
+  }
+
+  private enqueue(action: string, data: unknown): void {
+    const handlers = this.asyncHandlers.get(action);
+    if (!handlers?.size) return;
+    if (this.notifications.length >= this.options.notificationQueueCapacity) {
+      this.failClient(new RangeError("Notification queue capacity exceeded"));
+      return;
+    }
+    this.notifications.push({ action, handlers: [...handlers], data });
+    if (!this.delivery) {
+      this.delivery = new AbortController();
+      void this.deliver(this.delivery.signal);
+    }
+  }
+
+  private async deliver(signal: AbortSignal): Promise<void> {
+    try {
+      while (!signal.aborted && this.notifications.length) {
+        const { action, handlers, data } = this.notifications.shift()!;
+        for (const handler of handlers) {
+          if (signal.aborted) break;
+          if (!this.asyncHandlers.get(action)?.has(handler)) continue;
+          try {
+            await handler(data, signal);
+          } catch (error) {
+            if (!signal.aborted) this.emit("clientError", this.asError(error));
+          }
+        }
+      }
+    } finally {
+      if (this.delivery?.signal === signal) this.delivery = undefined;
+    }
+  }
+
+  private stopDelivery(): void {
+    this.notifications.length = 0;
+    const previous = this.delivery;
+    this.delivery = undefined;
+    previous?.abort();
+  }
+
+  public async send<T>(data: T, jsonify = true, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const socket = await this.waitForConnection(signal);
+    if (this.options.sendTimeout && socket.bufferedAmount) await this.waitForBuffer(socket, this.options.sendTimeout, signal);
+    signal?.throwIfAborted();
     this.assertSocketOpen(socket);
-    socket.send(jsonify ? JSON.stringify(data) : String(data));
+    socket.send(jsonify ? JSON.stringify(this.options.encodeData ? this.options.encodeData(data) : data) : String(data));
+    this.schedulePing();
     this.emit("send", data);
     this.debug("Data sent", data);
   }
@@ -306,6 +423,8 @@ export default class DarkWs {
 
   private async requestWithRetry<TResult, TPayload>(action: string, payload: TPayload | undefined, options: DarkWsRequestOptions): Promise<TResult> {
     const defaults = this.options.requestOptions?.(action) ?? {};
+    const signal = options.signal ?? defaults.signal;
+    const requireData = options.requireData ?? defaults.requireData;
     let connectionRetries = options.retry?.connectionClosed ?? defaults.retry?.connectionClosed ?? 0;
     let timeoutRetries = options.retry?.timeout ?? defaults.retry?.timeout ?? 0;
     const jitter = options.retry?.jitter ?? defaults.retry?.jitter ?? 0;
@@ -322,9 +441,11 @@ export default class DarkWs {
     const generation = this.closeGeneration;
     let sent = false;
     for (;;) {
+      signal?.throwIfAborted();
       try {
-        return await this.requestOnce<TResult, TPayload>(action, payload, timeout);
+        return await this.requestOnce<TResult, TPayload>(action, payload, timeout, signal, requireData);
       } catch (error) {
+        signal?.throwIfAborted();
         if (error instanceof ConnectionClosedError) sent ||= error.sent;
         if (error instanceof RequestTimeoutError) sent = true;
         const canRetry = !this.closedByClient && !this.disposed && generation === this.closeGeneration;
@@ -333,11 +454,24 @@ export default class DarkWs {
         else throw error instanceof ConnectionClosedError ? new ConnectionClosedError(error.message, sent) : error;
 
         await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(() => {
+          const cleanup = () => {
+            signal?.removeEventListener("abort", abort);
+            clearTimeout(timer);
             this.retryTimers.delete(timer);
+          };
+          const abort = () => {
+            cleanup();
+            reject(signal!.reason);
+          };
+          const timer = setTimeout(() => {
+            cleanup();
             resolve();
           }, Math.random() * jitter);
-          this.retryTimers.set(timer, message => reject(new ConnectionClosedError(message, sent)));
+          signal?.addEventListener("abort", abort, { once: true });
+          this.retryTimers.set(timer, message => {
+            cleanup();
+            reject(new ConnectionClosedError(message, sent));
+          });
         });
         // An explicit close stays terminal for this request even if the client was reopened meanwhile.
         if (generation !== this.closeGeneration) throw new ConnectionClosedError("Request retry cancelled because the client was closed", sent);
@@ -345,7 +479,7 @@ export default class DarkWs {
     }
   }
 
-  private requestOnce<TResult, TPayload>(action: string, payload: TPayload | undefined, timeoutMs?: number): Promise<TResult> {
+  private requestOnce<TResult, TPayload>(action: string, payload: TPayload | undefined, timeoutMs?: number, signal?: AbortSignal, requireData?: boolean): Promise<TResult> {
     const request: DarkWsRequest<TPayload> = {
       id: createId(),
       action,
@@ -355,42 +489,72 @@ export default class DarkWs {
     return new Promise<TResult>((resolve, reject) => {
       const resolver: RequestResolver = {
         request,
+        signal,
+        requireData,
         sent: false,
         resolve: (value) => resolve(value as TResult),
         reject,
       };
       this.requests.set(request.id, resolver);
+      if (signal) this.watchAbort(resolver, signal);
       void this.sendRequest(resolver, timeoutMs);
     });
   }
 
-  public authenticate(token: string): Promise<void> {
+  private watchAbort(resolver: RequestResolver, signal: AbortSignal): void {
+    const abort = () => {
+      this.clearResolver(resolver.request.id, resolver);
+      resolver.reject(signal.reason);
+      if (resolver.control && resolver.sent && resolver.socket) {
+        // A late text acknowledgement cannot be matched to a later command.
+        this.rejectRequestsFor(resolver.socket);
+        resolver.socket.close(1000);
+      }
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    resolver.removeAbort = () => signal.removeEventListener("abort", abort);
+  }
+
+  public authenticate(token: string, signal?: AbortSignal): Promise<void> {
     if (token === "") return Promise.reject(new TypeError("Token must not be empty; use logout() to sign out"));
     this.assertNotDisposed();
-    return this.withRequestSlot(() => this.systemRequest("auth", "auth:" + token));
+    const version = this.authenticationVersion;
+    return this.withRequestSlot(async () => {
+      signal?.throwIfAborted();
+      await this.systemRequest("auth", "auth:" + token, undefined, signal);
+      if (version === this.authenticationVersion) this.automaticAuthentication = true;
+    });
   }
 
-  public logout(): Promise<void> {
+  public logout(signal?: AbortSignal): Promise<void> {
     this.assertNotDisposed();
-    return this.withRequestSlot(() => this.systemRequest("logout", "logout"));
+    return this.withRequestSlot(() => {
+      signal?.throwIfAborted();
+      this.automaticAuthentication = false;
+      this.authenticationVersion++;
+      return this.systemRequest("logout", "logout", undefined, signal);
+    });
   }
 
-  private systemRequest(action: string, text: string, socket?: WebSocket): Promise<void> {
+  private systemRequest(action: string, text: string, socket?: WebSocket, signal?: AbortSignal): Promise<void> {
     this.assertNotDisposed();
     // Session restore on a new socket runs before queued commands, so it cannot join their chain.
     const previous = socket ? Promise.resolve() : this.controlTail;
     const result = new Promise<void>((resolve, reject) => {
       const resolver: RequestResolver = {
         request: { id: createId(), action },
+        signal,
         sent: false,
         control: true,
         resolve: () => resolve(),
         reject,
       };
       this.requests.set(resolver.request.id, resolver);
+      if (signal) this.watchAbort(resolver, signal);
       void this.sendRequest(resolver, this.options.controlTimeout, { text, previous, socket });
     });
-    if (!socket) this.controlTail = result.catch(() => {});
+    // Cancelling a queued control must not let its successor bypass the command in flight.
+    if (!socket) this.controlTail = Promise.all([previous, result.catch(() => {})]).then(() => {});
     return result;
   }
 
@@ -402,6 +566,7 @@ export default class DarkWs {
     this.closedByClient = true;
     this.closeGeneration++;
     this.cancelRetries("WebSocket connection was closed by the client");
+    this.stopDelivery();
     this.clearReconnectTimer();
     this.clearPingTimer();
     this.rejectConnectionWaiters(new ConnectionClosedError("WebSocket connection was closed by the client"));
@@ -412,6 +577,25 @@ export default class DarkWs {
     this.socket.close(code, code === 1000 ? "Normal closure" : "");
   }
 
+  /** Initiate close and bound the wait for the native event. Browsers cannot forcibly abort a socket. */
+  public async closeAsync(code = 1000): Promise<void> {
+    const socket = this.socket;
+    this.close(code);
+    if (!socket || socket.readyState === WebSocket.CLOSED) return;
+    await new Promise<void>((resolve, reject) => {
+      const off = this.on("close", event => {
+        if (event.target !== socket) return;
+        off();
+        clearTimeout(timer);
+        resolve();
+      });
+      const timer = setTimeout(() => {
+        off();
+        reject(new DOMException("WebSocket close timed out", "TimeoutError"));
+      }, this.options.closeTimeout);
+    });
+  }
+
   public dispose(): void {
     if (this.disposed) {
       return;
@@ -420,6 +604,8 @@ export default class DarkWs {
     this.closedByClient = true;
     this.closeGeneration++;
     this.cancelRetries("DarkWs client was disposed");
+    this.stopDelivery();
+    this.asyncHandlers.clear();
     this.visibilityDocument?.removeEventListener("visibilitychange", this.onVisibilityChange);
     this.clearReconnectTimer();
     this.clearPingTimer();
@@ -455,6 +641,7 @@ export default class DarkWs {
     this.clearPingTimer();
     if (previous) {
       this.socket = undefined;
+      this.stopDelivery();
       this.rejectRequestsFor(previous);
       previous.close();
     }
@@ -468,7 +655,7 @@ export default class DarkWs {
       this.clearPingTimer();
       this.schedulePing();
       const provider = this.options.authenticationToken;
-      if (provider) void this.restoreSession(socket, event, provider);
+      if (provider && this.automaticAuthentication) void this.restoreSession(socket, event, provider);
       else this.markReady(socket, event);
     });
     socket.addEventListener("error", (event) => this.emit("error", event));
@@ -478,8 +665,11 @@ export default class DarkWs {
       this.emit("close", event);
     });
     socket.addEventListener("message", (event) => {
-      // Any frame proves the socket alive: on a slow link the pong waits behind megabytes of queued data.
-      if (socket === this.socket) this.clearPongTimer();
+      // Queued messages from an old session must not settle controls or notify subscribers of the new one.
+      if (socket !== this.socket || this.closedByClient || this.disposed) return;
+      // Other traffic only satisfies the heartbeat in explicitly permissive mode.
+      if (!this.options.requirePong || event.data === "pong") this.clearPongTimer();
+      this.schedulePing();
       this.handleMessage(event);
     });
     return this;
@@ -503,13 +693,20 @@ export default class DarkWs {
   private async restoreSession(socket: WebSocket, event: Event, provider: NonNullable<DarkWsOptions["authenticationToken"]>): Promise<void> {
     try {
       const token = await provider();
-      if (token) await this.systemRequest("auth", "auth:" + token, socket);
+      if (this.automaticAuthentication) {
+        if (this.options.requireAuthentication && !token?.trim()) throw new Error("Missing authentication token");
+        if (token) await this.systemRequest("auth", "auth:" + token, socket);
+      }
     } catch (error) {
       if (socket !== this.socket || socket.readyState !== WebSocket.OPEN) return;
       const failure = error instanceof Error ? error : new Error(String(error));
       this.rejectConnectionWaiters(failure);
       this.rejectAll(failure);
       this.emit("sessionRestoreFailed", failure, event);
+      if (this.options.requireAuthentication && socket === this.socket) {
+        this.close();
+        return;
+      }
     }
     if (socket === this.socket && socket.readyState === WebSocket.OPEN) this.markReady(socket, event);
   }
@@ -524,23 +721,36 @@ export default class DarkWs {
     this.emit("open", event);
   }
 
-  private async waitForConnection(): Promise<WebSocket> {
+  private async waitForConnection(signal?: AbortSignal): Promise<WebSocket> {
     this.assertNotDisposed();
     if (this.closedByClient) throw new ConnectionClosedError("WebSocket connection was closed by the client");
     if (this.closed) this.connect();
+    signal?.throwIfAborted();
     if (this.ready && this.socket?.readyState === WebSocket.OPEN) {
       return this.socket;
     }
     return new Promise<WebSocket>((resolve, reject) => {
+      const abort = () => {
+        this.connectionWaiters.delete(waiter);
+        clearTimeout(waiter.timeout);
+        reject(signal!.reason);
+      };
       const waiter: ConnectionWaiter = {
-        resolve,
-        reject,
+        resolve: socket => {
+          signal?.removeEventListener("abort", abort);
+          resolve(socket);
+        },
+        reject: error => {
+          signal?.removeEventListener("abort", abort);
+          reject(error);
+        },
         timeout: setTimeout(() => {
           this.connectionWaiters.delete(waiter);
-          reject(new ConnectionClosedError("WebSocket connection wait timeout"));
+          waiter.reject(new ConnectionClosedError("WebSocket connection wait timeout"));
         }, this.options.waitConnectionTimeout),
       };
       this.connectionWaiters.add(waiter);
+      signal?.addEventListener("abort", abort, { once: true });
     });
   }
 
@@ -552,15 +762,32 @@ export default class DarkWs {
     this.connectionWaiters.clear();
   }
 
+  private async waitForBuffer(socket: WebSocket, timeout: number, signal?: AbortSignal): Promise<void> {
+    const deadline = performance.now() + timeout;
+    while (socket.bufferedAmount > 0) {
+      this.assertSocketOpen(socket);
+      signal?.throwIfAborted();
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new DOMException("WebSocket send queue timed out", "TimeoutError");
+      await new Promise(resolve => setTimeout(resolve, Math.min(10, Math.ceil(remaining))));
+    }
+  }
+
   private async sendRequest(resolver: RequestResolver, timeoutMs?: number, control?: { text: string; previous: Promise<void>; socket?: WebSocket }): Promise<void> {
     try {
-      const socket = control?.socket ?? await this.waitForConnection();
+      const socket = control?.socket ?? await this.waitForConnection(resolver.signal);
       resolver.socket = socket;
       if (control) await control.previous;
+      if (this.options.sendTimeout && socket.bufferedAmount) await this.waitForBuffer(socket, this.options.sendTimeout, resolver.signal);
       if (!this.requests.has(resolver.request.id)) return;
       this.assertSocketOpen(socket);
       if (control) this.controlRequest = resolver;
-      socket.send(control ? control.text : JSON.stringify(resolver.request));
+      const request = resolver.request;
+      const text = control ? control.text : JSON.stringify(this.options.encodeData && "data" in request
+        ? { ...request, data: this.options.encodeData(request.data) } : request);
+      if (!this.requests.has(request.id)) return;
+      socket.send(text);
+      this.schedulePing();
       resolver.sent = true;
       this.emit("send", resolver.request);
       if (!this.requests.has(resolver.request.id)) {
@@ -591,7 +818,29 @@ export default class DarkWs {
     }
   }
 
+  private asError(error: unknown): Error {
+    return error instanceof Error ? error : new Error(String(error));
+  }
+
+  private failClient(error: Error): void {
+    this.rejectConnectionWaiters(error);
+    this.rejectAll(error);
+    this.close();
+    this.emit("clientError", error);
+  }
+
   private handleMessage(event: MessageEvent): void {
+    const limit = this.options.maxMessageSizeBytes;
+    if (typeof event.data !== "string") {
+      if (limit || this.options.strictProtocol) this.failClient(new TypeError("Expected a text message"));
+      return;
+    }
+    // At most three UTF-8 bytes per UTF-16 code unit. Avoid encoding small messages twice.
+    if (limit && event.data.length * 3 > limit &&
+      (event.data.length > limit || new TextEncoder().encode(event.data).length > limit)) {
+      this.failClient(new RangeError("Message size limit exceeded"));
+      return;
+    }
     if (event.data === "pong") return;
     if (event.data === "auth:success" || event.data === "auth:failed" || event.data === "logout:success") {
       const resolver = this.controlRequest;
@@ -608,11 +857,25 @@ export default class DarkWs {
           !("id" in response) || typeof response.id !== "string") {
         throw new TypeError("Response must be an object with a string id");
       }
+      if (response.id === "@auth") return;
+      if (this.options.strictProtocol && "error" in response && typeof response.error !== "string") {
+        throw new TypeError("Response error must be a string");
+      }
       if (response.id === "@") {
-        if (!("action" in response) || typeof response.action !== "string" || response.action === "" || "error" in response) {
+        if (!("action" in response) || typeof response.action !== "string" || !response.action.trim() || "error" in response) {
           throw new TypeError("Broadcast must have a non-empty string action and no error");
         }
-        this.emit("message", response, event);
+        const action = response.action;
+        if ("data" in response && this.options.decodeData) {
+          try {
+            response.data = this.options.decodeData(response.data);
+          } catch (error) {
+            this.emit("clientError", this.asError(error));
+            return;
+          }
+        }
+        this.enqueue(action, "data" in response ? response.data : undefined);
+        if (!this.closedByClient) this.emit("message", response, event);
         return;
       }
       const resolver = this.requests.get(response.id);
@@ -627,8 +890,16 @@ export default class DarkWs {
         : undefined;
       this.clearResolver(response.id, resolver);
       if (error) resolver.reject(error);
-      else resolver.resolve(data);
+      else if (resolver.requireData && !("data" in response)) resolver.reject(new TypeError("Missing response data"));
+      else {
+        try {
+          resolver.resolve(this.options.decodeData && "data" in response ? this.options.decodeData(data) : data);
+        } catch (error) {
+          resolver.reject(this.asError(error));
+        }
+      }
     } catch (error) {
+      if (this.options.strictProtocol) this.failClient(this.asError(error));
       this.debug("Invalid message", error);
     }
   }
@@ -658,6 +929,7 @@ export default class DarkWs {
   }
 
   private clearResolver(id: string, resolver: RequestResolver): void {
+    resolver.removeAbort?.();
     if (this.controlRequest === resolver) this.controlRequest = undefined;
     if (resolver.timeout) {
       clearTimeout(resolver.timeout);
@@ -688,6 +960,7 @@ export default class DarkWs {
 
   // The current socket is gone: reconnect, or fail waiters at once when nothing would open another socket.
   private lost(): void {
+    this.stopDelivery();
     this.clearPingTimer();
     if (this.closedByClient || this.disposed) return;
     if (this.options.reconnect) this.scheduleReconnect();
@@ -722,9 +995,14 @@ export default class DarkWs {
   }
 
   private schedulePing(): void {
+    // Activity postpones the next ping without extending an outstanding reply deadline.
+    if (this.pingTimer !== undefined) clearTimeout(this.pingTimer);
+    this.pingTimer = undefined;
+    if (this.disposed || !this.connected || this.closedByClient) return;
     this.pingTimer = setTimeout(() => {
+      this.pingTimer = undefined;
       const socket = this.socket;
-      if (socket?.readyState === WebSocket.OPEN) {
+      if (socket?.readyState === WebSocket.OPEN && (!this.options.requirePong || this.pongTimer === undefined)) {
         socket.send("ping");
         if (this.options.pongTimeout > 0 && this.pongTimer === undefined) {
           this.pongTimer = setTimeout(() => this.pongTimedOut(socket), this.options.pongTimeout);
@@ -812,19 +1090,23 @@ export class LazyDarkWs {
     payload?: TPayload,
     options?: number | DarkWsRequestOptions,
   ): Promise<TResult> {
+    if (typeof options === "object") options.signal?.throwIfAborted();
     return this.connected().request<TResult, TPayload>(action, payload, options);
   }
 
-  public async send<T>(data: T, jsonify = true): Promise<void> {
-    return this.connected().send(data, jsonify);
+  public async send<T>(data: T, jsonify = true, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    return this.connected().send(data, jsonify, signal);
   }
 
-  public async authenticate(token: string): Promise<void> {
-    return this.connected().authenticate(token);
+  public async authenticate(token: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    return this.connected().authenticate(token, signal);
   }
 
-  public async logout(): Promise<void> {
-    return this.connected().logout();
+  public async logout(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    return this.connected().logout(signal);
   }
 
   public on<K extends keyof DarkWsEvents>(
@@ -846,6 +1128,14 @@ export class LazyDarkWs {
     return this.subscribe({ attach: client => client.onAction(action, callback) });
   }
 
+  public onActionAsync<TData = unknown>(action: string, callback: (data: TData, signal: AbortSignal) => Promise<void>): () => void {
+    return this.subscribe({ attach: client => client.onActionAsync(action, callback) });
+  }
+
+  public get pendingRequestCount(): number {
+    return this.client?.pendingRequestCount ?? 0;
+  }
+
   public reconnect(): void {
     this.instance.reconnect();
     this.started = true;
@@ -855,6 +1145,17 @@ export class LazyDarkWs {
   public close(code = 1000): void {
     this.client?.close(code);
     this.started = false;
+  }
+
+  public async closeAsync(code = 1000): Promise<void> {
+    this.started = false;
+    await this.client?.closeAsync(code);
+  }
+
+  public async connectAsync(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    this.started = true;
+    await this.instance.connectAsync(signal);
   }
 
   /**
