@@ -53,7 +53,8 @@ public sealed class BrowserClientTests {
           const dropped = new Promise(resolve => client.on("close", resolve));
           await assert.rejects(client.request("drop"), { name: "ConnectionClosedError" });
           await dropped;
-          // reconnect:false disables background retries; a new request still opens a socket.
+          await assert.rejects(client.request("stopped"), { name: "ConnectionClosedError" });
+          await client.connectAsync();
           assert.equal(await client.request("recovered"), 42);
         } finally {
           client.dispose();
@@ -111,9 +112,11 @@ public sealed class BrowserClientTests {
     [TestCase(true)]
     public async Task ClientsExposeRejectedRestorationAndDisabledReconnect(bool browser) {
         await using var server = await TestServer.StartAsync();
-        var scenario = ServeScenarioAsync();
-        var client = browser ? RunBrowserAsync(LIFECYCLE_SCRIPT, server) : RunDotNetLifecycleAsync(server);
-        await Task.WhenAll(client, scenario);
+        if (browser) {
+            await RunBrowserAsync(LIFECYCLE_SCRIPT, server.Endpoint, ServeScenarioAsync);
+        } else {
+            await Task.WhenAll(RunDotNetLifecycleAsync(server), ServeScenarioAsync());
+        }
         Assert.That(server.Connections, Is.EqualTo(3));
 
         async Task ServeScenarioAsync() {
@@ -182,7 +185,10 @@ public sealed class BrowserClientTests {
         Assert.That(await client.RequestAsync<int>("recovered"), Is.EqualTo(42));
     }
 
-    private static async Task<string> RunBrowserAsync(string source, TestServer server) {
+    private static Task<string> RunBrowserAsync(string source, TestServer server) =>
+        RunBrowserAsync(source, server.Endpoint);
+
+    internal static async Task<string> RunBrowserAsync(string source, Uri endpoint, Func<Task>? scenario = null) {
         var package = Path.Combine(RepositoryRoot(), "packages", "darkws");
         var compiler = Path.Combine(package, "node_modules", "typescript", "bin", "tsc");
         if (!File.Exists(compiler)) {
@@ -202,7 +208,13 @@ public sealed class BrowserClientTests {
             await File.WriteAllTextAsync(Path.Combine(output.FullName, "package.json"), """{ "type": "module" }""");
             var script = Path.Combine(output.FullName, "contract.mjs");
             await File.WriteAllTextAsync(script, source);
-            return await NodeAsync(script, server.Endpoint.Authority);
+            // Start the socket deadline after TypeScript compilation, even on a busy runner.
+            var client = NodeAsync(script, endpoint.Authority);
+            if (scenario is not null) {
+                await Task.WhenAll(client, scenario());
+            }
+
+            return await client;
         } finally {
             output.Delete(recursive: true);
         }

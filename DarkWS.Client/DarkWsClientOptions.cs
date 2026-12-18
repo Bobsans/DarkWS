@@ -11,7 +11,7 @@ public sealed class DarkWsClientOptions {
     /// <summary>Maximum connection attempt and connection wait duration. Default: 30 seconds.</summary>
     public TimeSpan ConnectionTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>Maximum send queue and write duration. Default: 30 seconds.</summary>
+    /// <summary>Maximum send queue and write duration. Default: 30 seconds. InfiniteTimeSpan disables the deadline.</summary>
     public TimeSpan SendTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>Response timeout after sending. Default: 60 seconds. InfiniteTimeSpan disables expiry.</summary>
@@ -38,16 +38,37 @@ public sealed class DarkWsClientOptions {
     /// <summary>Idle time before sending a text ping, restarted by sent or received data. Default: 30 seconds.</summary>
     public TimeSpan PingInterval { get; set; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>Maximum pong wait after writing a ping. Default: 30 seconds.</summary>
+    /// <summary>Maximum pong wait after writing a ping. Default: 30 seconds. InfiniteTimeSpan sends pings without requiring replies.</summary>
     public TimeSpan PongTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>Maximum incoming message size, including all fragments. Default: 1 MiB.</summary>
+    /// <summary>Maximum incoming message size, including all fragments. Default: 1 MiB. Use -1 for the platform limit.</summary>
     public int MaxMessageSizeBytes { get; set; } = 1024 * 1024;
 
     /// <summary>Maximum application requests, including connection waits. Default: 256.</summary>
     public int MaxPendingRequests { get; set; } = 256;
 
-    /// <summary>Maximum queued broadcasts, and maximum Error events waiting for slow handlers; further errors are dropped. Default: 256.</summary>
+    /// <summary>Disable application-level heartbeat entirely.</summary>
+    public bool DisableHeartbeat { get; set; }
+
+    /// <summary>Only a literal pong completes a heartbeat. Set false to accept any inbound message.</summary>
+    public bool RequirePong { get; set; } = true;
+
+    /// <summary>Reject malformed text messages. Size and frame limits always apply.</summary>
+    public bool StrictProtocol { get; set; } = true;
+
+    /// <summary>Permit anonymous readiness after missing credentials or failed automatic login.</summary>
+    public bool AllowAnonymous { get; set; }
+
+    /// <summary>Receives event names and diagnostic categories without credentials or payloads.</summary>
+    public Action<string, string>? Logger { get; set; }
+
+    /// <summary>Observe broadcasts after automatic authentication, including missing data.</summary>
+    public Action<string, JsonElement?>? OnMessage { get; set; }
+
+    /// <summary>Observe sent action and id. Raw sends have empty metadata. Tokens are never included.</summary>
+    public Action<string, string>? OnSend { get; set; }
+
+    /// <summary>Maximum queued broadcasts per subscription and waiting background errors. Default: 256.</summary>
     public int NotificationQueueCapacity { get; set; } = 256;
 
     /// <summary>Payload and result serializer options. The client takes a copy. Default: Web defaults.</summary>
@@ -65,7 +86,9 @@ public sealed class DarkWsClientOptions {
         }
 
         ValidateTimeout(ConnectionTimeout, nameof(ConnectionTimeout));
-        ValidateTimeout(SendTimeout, nameof(SendTimeout));
+        if (SendTimeout != Timeout.InfiniteTimeSpan) {
+            ValidateTimeout(SendTimeout, nameof(SendTimeout));
+        }
         ValidateTimeout(ReconnectTimeout, nameof(ReconnectTimeout));
         if (ControlTimeout is { } control && control != Timeout.InfiniteTimeSpan) {
             ValidateTimeout(control, nameof(ControlTimeout));
@@ -76,12 +99,20 @@ public sealed class DarkWsClientOptions {
 
         ValidateTimeout(CloseTimeout, nameof(CloseTimeout));
         ValidateTimeout(PingInterval, nameof(PingInterval));
-        ValidateTimeout(PongTimeout, nameof(PongTimeout));
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxMessageSizeBytes);
+        if (PongTimeout != Timeout.InfiniteTimeSpan) {
+            ValidateTimeout(PongTimeout, nameof(PongTimeout));
+        }
+
+        if (MaxMessageSizeBytes != -1) {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxMessageSizeBytes);
+        }
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxPendingRequests);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(NotificationQueueCapacity);
         ArgumentNullException.ThrowIfNull(JsonOptions);
         var copy = (DarkWsClientOptions)MemberwiseClone();
+        if (copy.MaxMessageSizeBytes == -1) {
+            copy.MaxMessageSizeBytes = int.MaxValue;
+        }
         copy.JsonOptions = new JsonSerializerOptions(JsonOptions);
         return copy;
     }

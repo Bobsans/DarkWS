@@ -24,19 +24,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.release.tag_name }}
+          fetch-depth: 0
           # npm, NuGet restore, and tests run third-party code; keep the token out of .git/config.
           persist-credentials: false
 
       - name: Set up .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
           dotnet-version: |
             8.0.x
             9.0.x
 
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Check Go SDK and public API
+        working-directory: go
+        run: |
+          go mod tidy -diff
+          go run -mod=readonly ./internal/apicheck
+          go vet ./...
+          go test -race -mod=readonly ./...
+
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -55,6 +70,10 @@ jobs:
           }
           $version = $env:RELEASE_TAG.Substring(1)
           ./scripts/check-version.ps1 -ExpectedVersion $version
+          $goCommit = git rev-parse --verify "refs/tags/go/v$version^{commit}"
+          if ($LASTEXITCODE -ne 0 -or $goCommit -ne (git rev-parse HEAD)) {
+              throw "Go module tag go/v$version must point to the release commit"
+          }
           if (-not (Select-String -LiteralPath CHANGELOG.md -Pattern "^## \[$([regex]::Escape($version))\]" -Quiet)) {
               throw "CHANGELOG.md must contain a release entry for $version"
           }
@@ -96,12 +115,12 @@ jobs:
           path: artifacts
 
       - name: Set up .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org

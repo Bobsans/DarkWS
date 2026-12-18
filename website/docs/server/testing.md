@@ -5,35 +5,49 @@ title: Testing handlers
 
 # Testing handlers
 
+For a cross-SDK check of `math:sum`, start with the [server and broadcast](../getting-started.md). In Go, extract the action into `registerSum` and run the test with `go test`. In C#, install `DarkWS.Testing` and use NUnit assertions.
+
+<CodeExample name="start/test" />
+
+## Go testing host
+
+Import `github.com/Bobsans/DarkWS/go/v5/testing` as `dwtest` alongside Go's
+standard `testing` package. This standalone test runs without a network listener.
+
+<CodeExample name="testing/host" />
+
+Register actions and filters on `host.Server`. Pass nil to `CreateConnection`
+for an anonymous call. Optionally supply an HTTP request as the second argument.
+Each invocation runs the server's request validation, authorization, binding,
+scope initializers, filters and response serialization.
+
+- `host.Invoke(ctx, conn, id, action, ...)` accepts an explicit request ID.
+- `host.Request(ctx, conn, action, ...)` generates an ID and returns the matching
+  envelope. Inspect `response.Error` for a server rejection. `dwtest.Request[T]`
+  decodes the result and returns a `*client.ResponseError` on rejection.
+- `host.Broadcasts()` includes publications without recipients and direct
+  self-delivery. `conn.SentMessages()` captures only messages delivered to that
+  connection. Both return independent snapshots.
+- `host.CreateScope(ctx, conn)` supplies a context and release function for
+  calling a handler directly, bypassing authorization and filters.
+
+Use the live client test above for upgrades, authentication commands, hooks,
+transport timeouts and frame limits. The in-process server rejects HTTP upgrades
+and external backplanes.
+
+## DarkWS.Testing
+
 `DarkWS.Testing` runs handlers without an HTTP server, a WebSocket, or Redis. It has
 no test framework dependency, so it works with NUnit, xUnit, MSTest, or anything else.
 
-```bash
-dotnet add package DarkWS.Testing
-```
+<CodeExample name="testing/install" />
 
 ## Invoke an action through the pipeline
 
 `DarkWsTestHost` builds a service provider with your DarkWS registrations and invokes
 registered actions exactly as the server does:
 
-```csharp
-using System.Text.Json;
-using DarkWS.Testing;
-using Microsoft.Extensions.DependencyInjection;
-
-await using var host = new DarkWsTestHost(builder => {
-    builder.AddHandlersFromAssemblyContaining<MessageHandler>();
-    builder.Services.AddScoped<IMessageStore, FakeMessageStore>();
-});
-
-var connection = host.CreateConnection(); // anonymous
-await host.InvokeAsync(connection, "message:echo",
-    JsonSerializer.SerializeToElement("hello"), requestId: "1");
-
-using var response = JsonDocument.Parse(connection.SentMessages.Single());
-Assert.That(response.RootElement.GetProperty("data").GetString(), Is.EqualTo("hello"));
-```
+<CodeExample name="testing/invoke" />
 
 `InvokeAsync` uses the real registration, authorization, JSON binding, scope
 initializers, action filters, error mapping, serialization, and async scope disposal.
@@ -44,10 +58,7 @@ argument configures `DarkWsOptions`, for example `options => options.AllowNullPa
 `RequestAsync` does the same and returns the response envelope, matched by request
 id, so broadcasts the action sends to the connection do not get in the way:
 
-```csharp
-var response = await host.RequestAsync(connection, "message:echo", JsonSerializer.SerializeToElement("hello"));
-Assert.That(response!.Value.GetProperty("data").GetString(), Is.EqualTo("hello"));
-```
+<CodeExample name="testing/response" />
 
 It returns null when the invocation ends without a response, as a cancelled one can.
 
@@ -56,10 +67,7 @@ It returns null when the invocation ends without a response, as a cancelled one 
 Pass a session to `CreateConnection`. Its principal must be authenticated
 (`Identity.IsAuthenticated` is true):
 
-```csharp
-var user = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "42")], "test"));
-var connection = host.CreateConnection(new AppSession("session-1", user, accountId, userId));
-```
+<CodeExample name="testing/authenticate" />
 
 The session of a test connection is fixed at creation.
 
@@ -69,16 +77,7 @@ The session of a test connection is fixed at creation.
 The real broadcaster also routes them to connections created by the host, so their
 `SentMessages` contain both responses and broadcast envelopes (`id` is `"@"`):
 
-```csharp
-var sender = host.CreateConnection(aliceSession);
-var receiver = host.CreateConnection(bobSession); // same account group
-
-await host.InvokeAsync(sender, "message:send",
-    JsonSerializer.SerializeToElement(new { text = "hi" }), requestId: "1");
-
-Assert.That(host.Broadcasts.Single().Action, Is.EqualTo("message:created"));
-Assert.That(receiver.SentMessages, Has.Count.EqualTo(1));
-```
+<CodeExample name="testing/broadcast" />
 
 Create several connections with different sessions and groups to verify targeting.
 Captured byte arrays are copies; treat them as read-only.
@@ -87,14 +86,7 @@ Captured byte arrays are copies; treat them as read-only.
 
 To call a handler method without the dispatcher, initialize its context from a scope:
 
-```csharp
-await using var scope = host.CreateScope(connection);
-var handler = new MessageHandler(new FakeMessageStore());
-scope.Initialize(handler);
-
-var result = handler.Echo("hello");
-await result.WriteResultAsync(new ResponseContext(connection, "direct", new DarkWsOptions()));
-```
+<CodeExample name="testing/unit" />
 
 `scope.Services` resolves constructor dependencies and registered handlers. Direct
 initialization sets the connection, session, cancellation, services, and broadcaster,

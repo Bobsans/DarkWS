@@ -36,6 +36,9 @@ public sealed class DarkWsConnectionException : Exception {
         CloseReason = closeReason;
     }
 
+    /// <summary>True if any request attempt may have reached the server.</summary>
+    public bool Sent { get; internal init; }
+
     /// <summary>Peer close status, when available.</summary>
     public WebSocketCloseStatus? CloseStatus { get; }
 

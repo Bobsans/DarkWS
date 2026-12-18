@@ -34,3 +34,40 @@ updates:
       npm-minor-and-patch:
         patterns: ["*"]
         update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /website
+    schedule:
+      interval: weekly
+    ignore:
+      # TypeDoc 0.28 supports TypeScript through 6.0.x.
+      - dependency-name: typescript
+        versions: [">=6.1.0"]
+    groups:
+      docusaurus:
+        patterns: ["@docusaurus/*"]
+      react:
+        patterns: ["react", "react-dom"]
+      website-minor-and-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: gomod
+    directory: /go
+    schedule:
+      interval: weekly
+    allow:
+      - dependency-type: all
+    ignore:
+      # Keep Go 1.24. Skip known incompatible releases, but surface future fixes.
+      - dependency-name: go
+      - dependency-name: github.com/coder/websocket
+        versions: ["1.8.16"]
+      - dependency-name: github.com/redis/go-redis/v9
+        versions: ["9.23.0", "9.24.0", "9.24.1"]
+      - dependency-name: golang.org/x/sys
+        versions: [">=0.42.0, <=0.51.0"]
+    groups:
+      go-minor-and-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]

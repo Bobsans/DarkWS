@@ -1,14 +1,13 @@
 ---
-sidebar_position: 2
-title: Аутентификация и сессии
+title: Аутентификация
 ---
 
-# Аутентификация и сессии
+# Аутентификация
 
 Сессия DarkWS — это неизменяемый объект, привязанный к соединению. Она содержит
 пользователя, id сессии, используемый для [рассылок по сессии](broadcasts.md), и группы,
 в которые входит соединение. Соединение без сессии анонимно и может вызывать только
-действия с `[AllowAnonymous]`.
+действия с `[AllowAnonymous]` или `server.AllowAnonymous`.
 
 Сессия устанавливается в двух местах:
 
@@ -17,6 +16,18 @@ title: Аутентификация и сессии
 2. **Командой.** Клиент отправляет по открытому сокету текстовую команду `auth:<token>`,
    чтобы войти или обновить учётные данные, и `logout`, чтобы выйти, — без
    переподключения.
+
+## Проверка учётных данных
+
+Возьмите [типы сессий](sessions.md) со следующей страницы и подключите собственную проверку токена. Для анонимного доступа верните `null` или `nil, nil`. В Go ошибка при установке соединения возвращает HTTP 401.
+
+<CodeExample name="server/authenticator" />
+
+Зарегистрируйте аутентификатор один раз до начала приёма запросов.
+
+<CodeExample name="server/register-auth" />
+
+Повторный вызов `AddAuthenticator` вызывает `InvalidOperationException`. Без `Authenticate` в Go доступны только анонимные соединения. По умолчанию неудачная команда `auth:` сбрасывает сессию. Как восстановить её, описано в разделе [аутентификации клиента](../clients/authentication.md).
 
 ## По умолчанию: identity ASP.NET {#default-the-aspnet-identity}
 
@@ -29,74 +40,6 @@ title: Аутентификация и сессии
 Этот аутентификатор по умолчанию доверяет только HTTP-identity. Он не проверяет
 команды `auth:<token>`: пока пользователь аутентифицирован, любой токен проходит успешно
 с той же identity. Зарегистрируйте собственный аутентификатор, чтобы проверять токены.
-
-## Типизированные сессии {#typed-sessions}
-
-Определите сессию с данными вашей предметной области:
-
-```csharp
-using System.Security.Claims;
-using DarkWS.Abstractions;
-
-public sealed record AppSession(
-    string Id,
-    ClaimsPrincipal User,
-    Guid AccountId,
-    Guid UserId
-) : IDarkWsSession {
-    public IReadOnlyCollection<string> Groups =>
-        [$"account:{AccountId}", $"user:{UserId}"];
-}
-```
-
-Реализуйте `IDarkWsAuthenticator`. Верните сессию, чтобы принять соединение, или null, чтобы
-оставить его анонимным:
-
-```csharp
-public sealed class AppAuthenticator(TokenValidator tokens) : IDarkWsAuthenticator {
-    public async ValueTask<IDarkWsSession?> AuthenticateAsync(
-        HttpContext context, string? token, CancellationToken cancellationToken) {
-        if (string.IsNullOrEmpty(token)) return null;
-        var ticket = await tokens.ValidateAsync(token, cancellationToken);
-        if (ticket is null) return null;
-        return new AppSession(ticket.SessionId, ticket.Principal, ticket.AccountId, ticket.UserId);
-    }
-}
-```
-
-Зарегистрируйте оба один раз в builder DarkWS:
-
-```csharp
-builder.Services
-    .AddDarkWs()
-    .AddHandlersFromAssemblyContaining<Program>()
-    .AddAuthenticator<AppAuthenticator, AppSession>();
-```
-
-Повторный вызов `AddAuthenticator` выбрасывает `InvalidOperationException` до изменения
-каких-либо регистраций.
-
-Типизированные обработчики получают сессию через `HandlerBase<TSession>`, а также могут
-внедрять её в конструкторы и scoped-сервисы:
-
-```csharp
-[Handler("message")]
-public sealed class MessageHandler(MessageService messages) : HandlerBase<AppSession> {
-    [Action("send")]
-    public async Task<IResponse> SendAsync(MessageInput input) {
-        var result = await messages.SendAsync(Session.UserId, input);
-        await PublishAsync(BroadcastTarget.Group($"account:{Session.AccountId}"), "message:created", result);
-        return Ok(result);
-    }
-}
-```
-
-Действие видит ту сессию, с которой оно было авторизовано. `auth:` или
-`logout`, пришедшие во время выполнения действия, её не меняют;
-`IWebSocketConnection.Session` всегда показывает актуальное значение.
-
-`HttpContext.User` следует решению аутентификатора: он заменяется при
-аутентификации и выходе, а отклонённый upgrade оставляет его анонимным.
 
 ## Время жизни аутентификатора {#authenticator-lifetime}
 
@@ -142,10 +85,7 @@ public sealed class MessageHandler(MessageService messages) : HandlerBase<AppSes
 - Команды сохраняют свой порядок относительно запросов в соединении.
 - Уже выполняющиеся действия при выходе не откатываются.
 
-Оба клиента отправляют эти команды за вас: `authenticate()`/`logout()` в браузере
-и `AuthenticateAsync`/`LogoutAsync` в .NET. Они также умеют восстанавливать сессию при
-каждом переподключении; см. страницы [браузерного](../clients/browser.md#authentication) и
-[.NET](../clients/dotnet.md#authentication) клиентов.
+[Клиентские SDK](../clients/authentication.md) отправляют эти команды и могут восстанавливать сессию после переподключения.
 
 ## Реакция на изменение сессии {#react-to-session-changes}
 
@@ -157,10 +97,7 @@ public sealed class MessageHandler(MessageService messages) : HandlerBase<AppSes
 
 ## Изменение групп {#changing-groups}
 
-Членство в группах читается из `IDarkWsSession.Groups` при добавлении соединения
-и после каждой повторной аутентификации. Если ваше приложение меняет членство другим
-способом, вызовите `Refresh(connection)` у внедрённого `IDarkWsConnections`; см.
-[Рассылки](broadcasts.md#connections-and-groups).
+Подробнее см. [сессии](sessions.md).
 
 ## Ответственность приложения {#responsibilities-of-the-application}
 

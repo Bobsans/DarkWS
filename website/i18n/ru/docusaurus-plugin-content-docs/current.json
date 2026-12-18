@@ -2,8 +2,11 @@
   "sidebar.defaultSidebar.category.Server": {
     "message": "Сервер"
   },
-  "sidebar.defaultSidebar.category.Clients": {
-    "message": "Клиенты"
+  "sidebar.defaultSidebar.category.Client": {
+    "message": "Клиент"
+  },
+  "sidebar.defaultSidebar.category.Protocol": {
+    "message": "Протоколы"
   },
   "sidebar.defaultSidebar.category.Guides": {
     "message": "Руководства"

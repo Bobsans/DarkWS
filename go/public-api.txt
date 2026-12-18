@@ -1,0 +1,192 @@
+package github.com/Bobsans/DarkWS/go/v5/client (client)
+const Closed State = "closed"
+const Connected State = "connected"
+const Connecting State = "connecting"
+const Disconnected State = "disconnected"
+const NoTimeout time.Duration = -1
+const Reconnecting State = "reconnecting"
+const TimeoutClose TimeoutStage = "close"
+const TimeoutConnection TimeoutStage = "connection"
+const TimeoutControl TimeoutStage = "control"
+const TimeoutPong TimeoutStage = "pong"
+const TimeoutResponse TimeoutStage = "response"
+const TimeoutSend TimeoutStage = "send"
+func (*Client).Authenticate(ctx context.Context, token string) error
+func (*Client).Call(ctx context.Context, action string, args ...any) (encoding/json.RawMessage, error)
+func (*Client).CallWithOptions(ctx context.Context, action string, options RequestOptions, args ...any) (data encoding/json.RawMessage, callErr error)
+func (*Client).Close() error
+func (*Client).Connect(ctx context.Context) error
+func (*Client).Disconnect(ctx context.Context) error
+func (*Client).Done() <-chan struct{}
+func (*Client).Err() error
+func (*Client).Logout(ctx context.Context) error
+func (*Client).PendingRequestCount() int
+func (*Client).Reconnect(ctx context.Context) error
+func (*Client).Send(ctx context.Context, value any) error
+func (*Client).SendAction(ctx context.Context, action string, args ...any) error
+func (*Client).SendText(ctx context.Context, text string) error
+func (*Client).State() State
+func (*Client).Stats() Stats
+func (*Client).Subscribe(action string) (*Subscription, error)
+func (*ConnectionError).Error() string
+func (*ConnectionError).Unwrap() error
+func (*NotificationError).Error() string
+func (*NotificationError).Unwrap() error
+func (*ResponseError).Error() string
+func (*Subscription).Close()
+func (*Subscription).Err() error
+func (*TimeoutError).Error() string
+func (*TimeoutError).Timeout() bool
+func (*TimeoutError).Unwrap() error
+func (*TypedSubscription[T]).Close()
+func (*TypedSubscription[T]).Err() error
+func Dial(ctx context.Context, endpoint string, options *Options) (*Client, error)
+func New(endpoint string, options *Options) (*Client, error)
+func RequestWithOptions[T any](ctx context.Context, c *Client, action string, options RequestOptions, args ...any) (T, error)
+func Request[T any](ctx context.Context, c *Client, action string, args ...any) (T, error)
+func Subscribe[T any](c *Client, action string) (*TypedSubscription[T], error)
+type Client struct{} [private fields]
+type ConnectionError struct{Sent bool; HTTPStatus int; CloseStatus int; CloseReason string} [private fields] [comparable]
+type NotificationError struct{Action string; Err error} [comparable]
+type Options struct{Logger *log/slog.Logger; Header net/http.Header; HTTPClient *net/http.Client; OnMessage func(action string, data encoding/json.RawMessage); OnSend func(action string, id string); AllowAnonymous bool; LenientProtocol bool; AnyMessagePong bool; OnStateChanged func(StateChange); OnError func(error); Query func(context.Context) (net/url.Values, error); RequestOptions func(action string) RequestOptions; Token func(context.Context) (string, error); DisableReconnect bool; DisableHeartbeat bool; ReconnectDelay time.Duration; ConnectTimeout time.Duration; SendTimeout time.Duration; CloseTimeout time.Duration; RequestTimeout time.Duration; ControlTimeout time.Duration; PingInterval time.Duration; PongTimeout time.Duration; MaxMessageBytes int64; MaxPending int; SubscriptionBuffer int}
+type RequestOptions struct{Timeout time.Duration; ConnectionClosedRetries int; TimeoutRetries int; RetryJitter time.Duration; DisableRetries bool} [comparable]
+type ResponseError struct{Code string; Data encoding/json.RawMessage; RequestID string; Action string}
+type State string
+type StateChange struct{Previous State; State State; Reason error} [comparable]
+type Stats struct{State State; PendingRequests int; Subscriptions int; ConnectionAttempts uint64; Connections uint64; Reconnections uint64; Requests uint64; RequestErrors uint64; Retries uint64; ResponseTimeouts uint64; Notifications uint64; SubscriptionOverflows uint64; BackgroundErrors uint64; DroppedErrors uint64} [comparable]
+type Subscription struct{C <-chan encoding/json.RawMessage} [private fields] [comparable]
+type TimeoutError struct{Stage TimeoutStage} [comparable]
+type TimeoutStage string
+type TypedSubscription[T any] struct{C <-chan T} [private fields] [comparable]
+var ErrAuthentication error
+var ErrBusy error
+var ErrClosed error
+var ErrConfiguration error
+var ErrDisconnected error
+var ErrNoData error
+var ErrProtocol error
+var ErrSlowConsumer error
+
+package github.com/Bobsans/DarkWS/go/v5/redis (redis)
+func (*Backplane).Metrics() []Metric
+func (*Backplane).Publish(ctx context.Context, wire []byte) error
+func (*Backplane).Stats() Stats
+func (*Backplane).Subscribe(ctx context.Context, deliver func(context.Context, []byte) error) (io.Closer, error)
+func New(client github.com/redis/go-redis/v9.UniversalClient, channel string, options *Options) (*Backplane, error)
+type Backplane struct{} [private fields] [comparable]
+type Metric struct{Name string; Channel string; Reason string; Value uint64} [comparable]
+type Options struct{Logger *log/slog.Logger; QueueCapacity int; MaxMessageSizeBytes int} [comparable]
+type Stats struct{Received uint64; DroppedOversize uint64; DroppedCapacity uint64; Rejected uint64; DeliveryErrors uint64; Published uint64; PublishErrors uint64} [comparable]
+
+package github.com/Bobsans/DarkWS/go/v5/server (server)
+const AllowAnonymous ActionOption = 1
+const AuthorizationRequired untyped string = "darkws:error:authorization-required"
+const Busy untyped string = "darkws:error:busy"
+const InvalidAction untyped string = "darkws:error:invalid-action"
+const InvalidRequest untyped string = "darkws:error:invalid-request"
+const RequestFailed untyped string = "darkws:error:request-failed"
+const TargetAll BroadcastTargetType = 0
+const TargetConnection BroadcastTargetType = 1
+const TargetGroup BroadcastTargetType = 3
+const TargetGroups BroadcastTargetType = 4
+const TargetInvalid BroadcastTargetType = -1
+const TargetSession BroadcastTargetType = 2
+func (*BroadcastMessage).UnmarshalJSON(wire []byte) error
+func (*LocalConnection).Close() error
+func (*LocalConnection).ID() string
+func (*LocalConnection).Invoke(parent context.Context, wire []byte) ([]byte, error)
+func (*LocalConnection).IsOpen() bool
+func (*LocalConnection).Scope(parent context.Context) (context.Context, context.CancelFunc)
+func (*LocalServer).Open(session *Session, upgrade *net/http.Request, sink func(context.Context, []byte) error) (*LocalConnection, error)
+func (*LocalServer).Server() *Server
+func (*ResponseError).Error() string
+func (*Server).AddActionFilter(f ActionFilter)
+func (*Server).AddConnectionHooks(h ConnectionHooks)
+func (*Server).AddRequestFilter(f RequestFilter)
+func (*Server).AddScopeInitializer(init ScopeInitializer)
+func (*Server).Close() error
+func (*Server).CloseConnection(ctx context.Context, id string) error
+func (*Server).Connections() Connections
+func (*Server).Disconnect(id string)
+func (*Server).Publish(ctx context.Context, target BroadcastTarget, action string, data ...any) error
+func (*Server).SendText(ctx context.Context, id string, text string) error
+func (*Server).ServeHTTP(w net/http.ResponseWriter, r *net/http.Request)
+func (*Server).SetActionMetadata(name string, metadata any)
+func (*Server).Shutdown(ctx context.Context) error
+func (*Server).Stats() Stats
+func (*Server).UseBackplane(ctx context.Context, b Backplane) error
+func (*Server).UseMessageBackplane(ctx context.Context, b MessageBackplane) error
+func (BroadcastMessage).MarshalJSON() ([]byte, error)
+func (BroadcastMessage).Validate() error
+func (BroadcastTarget).ExceptConnection(id string) BroadcastTarget
+func (BroadcastTarget).ExceptSession(id string) BroadcastTarget
+func (BroadcastTarget).Exclusions() BroadcastExclusion
+func (BroadcastTarget).Groups() []string
+func (BroadcastTarget).ID() string
+func (BroadcastTarget).Type() BroadcastTargetType
+func (Connections).Find(id string) (Connection, bool)
+func (Connections).GetAll() []Connection
+func (Connections).GetByGroup(group string) []Connection
+func (Connections).GetBySession(id string) []Connection
+func (Connections).Refresh(conn Connection) bool
+func ActionFromContext(ctx context.Context) (ActionContext, bool)
+func All() BroadcastTarget
+func AsMessageBackplane(b Backplane) MessageBackplane
+func ConnectionFromContext(ctx context.Context) (Connection, bool)
+func ConnectionID(ctx context.Context) string
+func Error(code string, details ...any) error
+func Handle[In, Out any](s *Server, name string, fn func(context.Context, In) (Out, error), options ...ActionOption)
+func New(options *Options) *Server
+func NewLocal(opts *Options, published func(BroadcastMessage)) *LocalServer
+func RequestFromContext(ctx context.Context) (RequestContext, bool)
+func Self(ctx context.Context) BroadcastTarget
+func SessionFromContext(ctx context.Context) *Session
+func ToConnection(id string) BroadcastTarget
+func ToGroup(name string) BroadcastTarget
+func ToGroups(names ...string) BroadcastTarget
+func ToSession(id string) BroadcastTarget
+func UpgradeRequest(ctx context.Context) *net/http.Request
+type ActionContext struct{RequestContext; Payload any}
+type ActionFilter func(context.Context, ActionContext, Next) (any, error)
+type ActionInfo struct{Name string; AllowAnonymous bool; InputType reflect.Type; OutputType reflect.Type; Metadata any} [comparable]
+type ActionOption int
+type Backplane interface{Publish(context.Context, []byte) error; Subscribe(context.Context, func(context.Context, []byte) error) (io.Closer, error)}
+type BroadcastExclusion struct{ConnectionID string "json:\"connectionId,omitempty\""; SessionID string "json:\"sessionId,omitempty\""} [comparable]
+type BroadcastMessage struct{Target BroadcastTarget; Action string; Data encoding/json.RawMessage}
+type BroadcastTarget struct{} [private fields]
+type BroadcastTargetType int
+type Connection struct{ID string; Session *Session} [private fields] [comparable]
+type ConnectionHooks struct{OnOpen func(context.Context) error; OnAuthenticated func(ctx context.Context, previous *Session) error; OnClose func(context.Context) error}
+type Connections struct{} [private fields] [comparable]
+type LocalConnection struct{} [private fields] [comparable]
+type LocalServer struct{} [private fields]
+type MessageBackplane interface{Publish(context.Context, BroadcastMessage) error; Subscribe(context.Context, func(context.Context, BroadcastMessage) error) (io.Closer, error)}
+type Next func(context.Context) (any, error)
+type NoData struct{} [comparable]
+type Options struct{Logger *log/slog.Logger; AcceptAnonymousOnUpgradeAuthenticationException bool; MarshalPayload func(any) ([]byte, error); UnmarshalPayload func([]byte, any) error; MaxConcurrentBroadcastSends int; KeepAliveInterval time.Duration; KeepAliveTimeout time.Duration; Authenticate func(context.Context, *net/http.Request, string) (*Session, error); AuthenticationQueryParameter string; KeepSessionOnFailedAuthentication bool; EnableCompression bool; InvalidRequestError string; InvalidActionError string; AuthorizationRequiredError string; RequestFailedError string; BusyError string; AllowedOrigins []string; MaxMessageSizeBytes int64; MaxConcurrentRequestsPerConnection int; RequestQueueTimeout time.Duration; ReceiveIdleTimeout time.Duration; SendTimeout time.Duration; BroadcastSendTimeout time.Duration; ShutdownTimeout time.Duration}
+type RequestContext struct{RequestID string; ActionName string; Action *ActionInfo; RawPayload encoding/json.RawMessage; ConnectionID string; Session *Session}
+type RequestFilter func(context.Context, RequestContext, Next) (any, error)
+type ResponseError struct{Code string; Data any} [comparable]
+type ScopeInitializer func(context.Context) (context.Context, error)
+type Server struct{} [private fields]
+type Session struct{ID string; Groups []string; Value any}
+type Stats struct{ActiveConnections int; ConnectionsOpened uint64; ConnectionsClosed uint64; ActiveRequests int64; Requests uint64; Completed uint64; Rejected uint64; Failed uint64; Canceled uint64; RequestDuration time.Duration; Malformed uint64; Busy uint64; QueueOverflows uint64; AuthenticationErrors uint64; AuthenticationRejections uint64; HookErrors uint64; Broadcasts uint64; PublishErrors uint64; Deliveries uint64; WriteErrors uint64; BackplaneReceived uint64; InvalidBroadcasts uint64; ShutdownTimeouts uint64} [comparable]
+var ErrInvalidBroadcast error
+
+package github.com/Bobsans/DarkWS/go/v5/testing (testing)
+func (*Connection).Close() error
+func (*Connection).ID() string
+func (*Connection).IsOpen() bool
+func (*Connection).SentMessages() []encoding/json.RawMessage
+func (*Host).Broadcasts() []github.com/Bobsans/DarkWS/go/v5/server.BroadcastMessage
+func (*Host).Close() error
+func (*Host).CreateConnection(session *github.com/Bobsans/DarkWS/go/v5/server.Session, upgrade ...*net/http.Request) (*Connection, error)
+func (*Host).CreateScope(ctx context.Context, c *Connection) (context.Context, context.CancelFunc, error)
+func (*Host).Invoke(ctx context.Context, c *Connection, id string, action string, args ...any) (Response, error)
+func (*Host).Request(ctx context.Context, c *Connection, action string, args ...any) (Response, error)
+func NewHost(opts *github.com/Bobsans/DarkWS/go/v5/server.Options) *Host
+func Request[T any](ctx context.Context, c *Connection, action string, args ...any) (T, error)
+type Connection struct{} [private fields]
+type Host struct{Server *github.com/Bobsans/DarkWS/go/v5/server.Server} [private fields]
+type Response struct{ID string "json:\"id\""; Error string "json:\"error,omitempty\""; Data encoding/json.RawMessage "json:\"data,omitempty\""}
+

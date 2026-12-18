@@ -4,7 +4,6 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -28,16 +27,20 @@ public static class DarkWsEndpointRouteBuilderExtensions {
             var options = context.RequestServices.GetRequiredService<IOptions<DarkWsOptions>>().Value;
             // Checked before authentication: a cross-site page must not reach the authenticator with the user's cookies.
             var origin = context.Request.Headers.Origin.ToString();
-            if (options.AllowedOrigins.Count > 0 && origin.Length > 0
-                && !options.AllowedOrigins.Contains(origin, StringComparer.OrdinalIgnoreCase)) {
+            if (context.Request.Headers.ContainsKey("Origin") && !AllowsOrigin(origin, context.Request.Host.Value, options.AllowedOrigins)) {
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 return;
             }
 
-            var lifetime = context.RequestServices.GetRequiredService<IHostApplicationLifetime>();
+            var server = context.RequestServices.GetRequiredService<DarkWsServer>();
+            using var upgrade = server.BeginUpgrade();
+            if (upgrade is null) {
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return;
+            }
             using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
                 context.RequestAborted,
-                lifetime.ApplicationStopping
+                server.Stopping
             );
 
             var token = context.Request.Query[options.AuthenticationQueryParameter].FirstOrDefault();
@@ -45,9 +48,13 @@ public static class DarkWsEndpointRouteBuilderExtensions {
             IDarkWsSession? session = null;
             try {
                 session = await authenticator.AuthenticateAsync(context, token, cancellation.Token);
+            } catch (OperationCanceledException) when (server.Stopping.IsCancellationRequested && !context.RequestAborted.IsCancellationRequested) {
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return;
             } catch (OperationCanceledException) when (cancellation.IsCancellationRequested) {
                 throw;
             } catch (Exception error) {
+                Interlocked.Increment(ref server.Counters.AuthenticationErrors);
                 // A throwing authenticator is a bug or an outage, unlike a rejected token, which returns null.
                 context.RequestServices.GetRequiredService<ILoggerFactory>()
                     .CreateLogger(typeof(DarkWsEndpointRouteBuilderExtensions))
@@ -56,6 +63,10 @@ public static class DarkWsEndpointRouteBuilderExtensions {
                     context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                     return;
                 }
+            }
+            if (server.Stopping.IsCancellationRequested) {
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return;
             }
             // HttpContext.User follows the authenticator's decision, as it does after auth:/logout.
             context.User = session?.User ?? new ClaimsPrincipal(new ClaimsIdentity());
@@ -71,17 +82,30 @@ public static class DarkWsEndpointRouteBuilderExtensions {
             });
             var connection = new WebSocketConnection(socket, context, session, options.MaxMessageSizeBytes) {
                 SendTimeout = options.SendTimeout,
-#if NET8_0
                 ReceiveIdleTimeout = options.ReceiveIdleTimeout
-#endif
             };
             try {
-                await context.RequestServices.GetRequiredService<WebSocketHandler>()
-                    .AcceptAsync(connection, cancellation.Token);
+                var serving = context.RequestServices.GetRequiredService<WebSocketHandler>()
+                    .AcceptAsync(connection, context.RequestAborted);
+                upgrade.Dispose();
+                await serving;
             } finally {
                 // The request ends when this delegate returns; handlers still running past shutdown must not use it.
                 connection.CompleteUpgradeRequest();
             }
         });
+    }
+
+    internal static bool AllowsOrigin(string origin, string? host, IList<string> allowed) {
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")
+            || origin.Length <= uri.Scheme.Length + 3 || !origin.StartsWith(uri.Scheme + "://", StringComparison.OrdinalIgnoreCase)) {
+            return false;
+        }
+        var authority = origin[(uri.Scheme.Length + 3)..];
+        if (authority.IndexOfAny(['/', '?', '#', '@', ',', '\\']) >= 0 || authority.Any(char.IsWhiteSpace)) {
+            return false;
+        }
+        return allowed.Count == 0 ? authority.Equals(host, StringComparison.OrdinalIgnoreCase)
+            : allowed.Contains(origin, StringComparer.OrdinalIgnoreCase);
     }
 }

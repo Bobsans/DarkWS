@@ -55,6 +55,7 @@ internal sealed class WebSocketConnection(
     public bool IsOpen => !Volatile.Read(ref _closing) && WebSocket.State == WebSocketState.Open;
 
     internal TimeSpan ReceiveIdleTimeout { get; init; } = Timeout.InfiniteTimeSpan;
+    internal ServerCounters? Counters { get; set; }
     internal TimeSpan SendTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
     internal void SetSession(IDarkWsSession? value) {
@@ -92,6 +93,10 @@ internal sealed class WebSocketConnection(
                     ), Array.Empty<byte>());
                 }
 
+                if (result.MessageType != WebSocketMessageType.Text) {
+                    await CloseOutputAsync(WebSocketCloseStatus.InvalidMessageType, "Expected text", cancellationToken);
+                    return new ReceivedMessage(new WebSocketReceiveResult(0, WebSocketMessageType.Close, true, WebSocketCloseStatus.InvalidMessageType, null), []);
+                }
                 await stream.WriteAsync(buffer.AsMemory(0, result.Count), cancellationToken);
             } while (!result.EndOfMessage);
         } catch (OperationCanceledException error) when (idle?.IsCancellationRequested == true && !cancellationToken.IsCancellationRequested) {
@@ -137,6 +142,11 @@ internal sealed class WebSocketConnection(
             } catch (OperationCanceledException) when (_stopping.IsCancellationRequested && !cancellationToken.IsCancellationRequested) {
                 // Shutdown cancels stale broadcasts without reporting an application error.
             }
+        } catch {
+            if (Counters is { } counters && !cancellationToken.IsCancellationRequested) {
+                Interlocked.Increment(ref counters.WriteErrors);
+            }
+            throw;
         } finally {
             EndOperation();
         }

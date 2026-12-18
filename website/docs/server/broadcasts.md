@@ -8,47 +8,29 @@ title: Broadcasts
 A broadcast is a server-initiated message with an action name and optional data.
 Clients receive it as `{ "id": "@", "action": "…", "data": … }`.
 
-Publish from a handler with `PublishAsync`, or from any service by injecting
-`IBroadcaster`:
+Call `s.Publish` in Go. In C#, call `PublishAsync` from a handler or inject `IBroadcaster` into a service.
 
-```csharp
-public sealed class OrderNotifier(IBroadcaster broadcaster) {
-    public Task OrderShippedAsync(Order order, CancellationToken ct) =>
-        broadcaster.PublishAsync(
-            BroadcastTarget.Group($"account:{order.AccountId}"),
-            "order:shipped",
-            new { order.Id, order.TrackingNumber },
-            ct);
-}
-```
+<CodeExample name="server/notify" />
 
 `PublishAsync(target, action)` sends no `data` field. The overloads with data always
 write it, as JSON `null` for a null value, regardless of `JsonOptions.DefaultIgnoreCondition`.
 
 ## Targets
 
-`BroadcastTarget` selects the recipients:
+Omit the last argument to `s.Publish` for no data or pass `nil` for JSON null.
 
-| Target | Recipients |
-| --- | --- |
-| `BroadcastTarget.All` | Every connection |
-| `BroadcastTarget.Connection(id)` | One connection |
-| `BroadcastTarget.Session(id)` | Every connection of one session, such as all tabs of a user |
-| `BroadcastTarget.Group(name)` | Connections whose session lists the group |
-| `BroadcastTarget.Groups(names)` | The union of several groups, once per connection |
-| `Self` (in handlers) | The calling connection |
+| C# | Go | Recipients |
+| --- | --- | --- |
+| `BroadcastTarget.All` | `server.All()` | Every connection |
+| `BroadcastTarget.Connection(id)` | `server.ToConnection(id)` | One connection |
+| `BroadcastTarget.Session(id)` | `server.ToSession(id)` | Every connection of one session, such as all tabs of a user |
+| `BroadcastTarget.Group(name)` | `server.ToGroup(name)` | Connections whose session lists the group |
+| `BroadcastTarget.Groups(names)` | `server.ToGroups(names...)` | The union of several groups, once per connection |
+| `Self` (in handlers) | `server.Self(ctx)` | The calling connection |
 
 Group targets can exclude recipients:
 
-```csharp
-await PublishAsync(
-    BroadcastTarget.Groups(["account:42", "editors"]).ExceptConnection(Connection.Id),
-    "document:changed", new { DocumentId = 7 });
-
-await PublishAsync(
-    BroadcastTarget.Group("account:42").ExceptSession(Session.Id),
-    "document:changed");
-```
+<CodeExample name="server/exclude" />
 
 - `ExceptConnection` skips one connection, typically the caller.
 - `ExceptSession` skips every connection of a session.
@@ -66,15 +48,14 @@ cancelled token throws before publishing.
 
 - **Selection** uses one snapshot of the group and session indexes.
 - **Serialization** happens once per broadcast; all recipients share the same bytes.
-- **Local delivery** writes to all recipients concurrently. A socket that does not
-  accept the write within `BroadcastSendTimeout` (10 seconds) is aborted without
-  delaying the others. The deadline starts once the connection's send lock is
-  acquired, so time spent queued behind other messages of the same connection is
-  not counted.
+- **Local delivery** runs up to `MaxConcurrentBroadcastSends` writes per publication
+  (default 32). Each recipient gets its own `BroadcastSendTimeout` (10 seconds)
+  after acquiring the socket writer. A timeout aborts that socket. Other writes
+  continue. Both SDKs report the first write error after dispatch finishes.
+  A partial failure can leave some recipients updated. Avoid blind retries.
 - **Order** on one connection is not guaranteed. Include a version or sequence number
   in the data when order matters.
-- **Cancellation** of the publisher's token prevents publishing but does not stop a
-  delivery that has started.
+- **Cancellation** stops new local writes. Writes already started retain their deadlines.
 - **Completion**: with the in-memory backplane `PublishAsync` completes after local
   delivery; with Redis it completes when Redis accepts the message.
 - **Local connection targets**: a `Connection` target (including `Self`) whose
@@ -87,32 +68,58 @@ cancelled token throws before publishing.
 
 ## Connections and groups
 
-Inject `IDarkWsConnections` to inspect local connections:
+Use `s.Connections()` in Go or inject `IDarkWsConnections` in ASP.NET Core.
 
-```csharp
-public sealed class PresenceService(IDarkWsConnections connections) {
-    public int OnlineInAccount(Guid accountId) =>
-        connections.GetByGroup($"account:{accountId}").Count;
-}
-```
+<CodeExample name="server/connections" />
 
 | Member | Purpose |
 | --- | --- |
-| `Find(id)` | One connection, or null |
+| `Find(id)` | A snapshot and a boolean in Go, a connection or null in C# |
 | `GetAll()` | Every connection on this instance |
 | `GetBySession(id)` | Connections of one session |
 | `GetByGroup(name)` | Members of one group |
-| `Refresh(connection)` | Re-reads the connection's session groups into the indexes |
+| `Refresh(connection)` | Updates local group membership and indexes |
 
-Groups are snapshotted when a connection is added and after each re-authentication.
+Go returns independent snapshots. Change `conn.Session.Groups` using trusted
+application data, then call `s.Connections().Refresh(conn)`. Only groups change.
+An empty list clears membership. A stale snapshot cannot overwrite a newer
+refresh, a logout or a new login, even with the same session ID. If Refresh
+returns false, check the current identity and permissions before retrying.
+In an action, `server.ConnectionFromContext(ctx)` captures the admitted revision.
+
+In ASP.NET Core groups are snapshotted when a connection is added and after each re-authentication.
 If your session exposes groups that change independently, call `Refresh(connection)`
 afterwards. It returns false for a closed or unregistered connection, so a refresh
 that races with disconnect cannot register it again.
+
+For a conditional update in ASP.NET Core, resolve `DarkWsServer` and call
+`server.CaptureSession(Connection.Id, Session)` inside an authenticated handler.
+Pass an immutable copy with the new groups to `snapshot.TryRefresh(copy)`.
+Keep the same session type, ID and principal instance. A missing snapshot or
+a false result means you must recheck the session before retrying.
 
 These lookups see only the current instance. With Redis, broadcasts still reach
 connections on every instance.
 
 ## Backplanes
+
+### Go
+
+Implement `server.MessageBackplane` and register it with
+`s.UseMessageBackplane(ctx, bus)`. Its `Publish` method accepts a
+`server.BroadcastMessage`. The transport delivers to all subscribers,
+including the publishing node. `Subscribe` waits for readiness and returns
+an `io.Closer`. Its context limits setup. Register one transport per server.
+
+<CodeExample name="server/backplane" />
+
+The existing byte interface works with `s.UseBackplane(ctx, raw)`. Wrap it in
+`server.AsMessageBackplane(raw)` for typed access. The validated JSON codec
+preserves omitted data and explicit null and rejects ambiguous routing fields.
+Keep application-specific fields inside `data`. Inspect the target with
+`Type()`, `ID()`, `Groups()` and `Exclusions()`.
+
+### ASP.NET Core
 
 The broadcaster hands every message, except one for a local connection target, to an
 `IDarkWsBackplane`, which delivers it to each server instance. The default in-memory backplane serves one instance.
@@ -122,6 +129,10 @@ change when the backplane changes.
 A custom backplane implements `PublishAsync(BroadcastMessage)`, `SubscribeAsync(listener)`,
 and `UnsubscribeAsync()`. Register it as a singleton `IDarkWsBackplane` with
 `services.Replace(...)`, or with `AddSingleton` before calling `AddDarkWs()`.
+
+For a byte transport derive from `RawDarkWsBackplane`. The adapter uses
+`BroadcastCodec.Encode` and `BroadcastCodec.Decode` to validate Redis 1.0 routing
+and preserve missing versus null payloads.
 
 If you construct a `BroadcastMessage` directly, keep its caller-supplied group list
 unchanged while the message is in use; that low-level DTO does not copy the list.

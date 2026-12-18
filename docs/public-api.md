@@ -1,6 +1,24 @@
 # Public API maintenance
 
-All four libraries reference Microsoft.CodeAnalysis.PublicApiAnalyzers as a private
+## Go
+
+The [reviewed snapshot](../go/public-api.txt) covers the public client, server,
+Redis and testing packages. From `go/`, run `go run -mod=readonly ./internal/apicheck`.
+CI and release verification fail on missing or changed baselines. To propose
+an intentional change, run `go run ./internal/apicheck -write`, inspect
+`git diff -- public-api.txt`, and review the SemVer impact before committing
+the snapshot with its implementation and migration notes.
+
+The checker uses compiler export data for the active build. It records exported
+types, fields in declaration order, tags, comparability, signatures, methods,
+interfaces and constant values. Private field names and comments are excluded.
+Command packages and internal packages are excluded. The check detects drift,
+including compatible additions. It does not decide whether a change is breaking,
+test other build tags or establish protocol compatibility.
+
+## .NET
+
+The published .NET libraries reference Microsoft.CodeAnalysis.PublicApiAnalyzers as a private
 build dependency. Ordinary builds and CI reject undeclared API additions/removals,
 duplicate entries, missing baseline files, and inconsistent removal markers.
 Nullability is tracked alongside signatures and optional parameter defaults.

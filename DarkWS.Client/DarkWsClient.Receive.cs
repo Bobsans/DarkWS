@@ -64,8 +64,11 @@ public sealed partial class DarkWsClient {
                 throw new DarkWsProtocolException("The message is not valid UTF-8.", WebSocketCloseStatus.InvalidPayloadData);
             }
 
-            if (text == "pong") {
+            if (!_options.RequirePong || text == "pong") {
                 Volatile.Read(ref connection.Pong)?.TrySetResult(true);
+            }
+
+            if (text == "pong") {
                 continue;
             }
 
@@ -75,6 +78,10 @@ public sealed partial class DarkWsClient {
                     if (text == "auth:failed") {
                         control.Completion.TrySetException(new DarkWsResponseException(text, null, string.Empty, control.Action));
                     } else {
+                        if (text == "auth:success") {
+                            connection.Authenticating = false;
+                        }
+
                         control.Completion.TrySetResult(null);
                     }
                 }
@@ -95,7 +102,16 @@ public sealed partial class DarkWsClient {
                 }
 
                 if (root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.String) {
-                    throw new DarkWsProtocolException("The response error must be a string.");
+                    var failure = new DarkWsProtocolException("The response error must be a string.");
+                    if (_options.StrictProtocol) {
+                        throw failure;
+                    }
+
+                    if (connection.Pending.TryRemove(id, out var invalid)) {
+                        invalid.Completion.TrySetException(failure);
+                    }
+
+                    continue;
                 }
 
                 JsonElement? data = root.TryGetProperty("data", out var dataElement) ? dataElement.Clone() : null;
@@ -112,8 +128,12 @@ public sealed partial class DarkWsClient {
                         pending.Completion.TrySetResult(data);
                     }
                 }
+            } catch (DarkWsProtocolException) when (!_options.StrictProtocol) {
+                // Ignore malformed text envelopes in compatibility mode.
             } catch (JsonException) {
-                throw new DarkWsProtocolException("The message is not valid JSON.");
+                if (_options.StrictProtocol) {
+                    throw new DarkWsProtocolException("The message is not valid JSON.");
+                }
             }
         }
     }
@@ -134,7 +154,9 @@ public sealed partial class DarkWsClient {
                     continue;
                 }
                 try {
-                    await pong.Task.WaitAsync(_options.PongTimeout, connection.Token).ConfigureAwait(false);
+                    if (_options.PongTimeout != Timeout.InfiniteTimeSpan) {
+                        await pong.Task.WaitAsync(_options.PongTimeout, connection.Token).ConfigureAwait(false);
+                    }
                 } catch (TimeoutException) {
                     throw new DarkWsConnectionException("The server did not acknowledge the heartbeat.");
                 }
@@ -192,41 +214,20 @@ public sealed partial class DarkWsClient {
 
     private void EnqueueNotification(Connection connection, string action, JsonElement? data) {
         lock (_sync) {
-            if (_state == DarkWsClientState.Disposed || connection.Token.IsCancellationRequested) {
+            if (_state == DarkWsClientState.Disposed || connection.Authenticating || connection.Token.IsCancellationRequested) {
                 return;
             }
 
-            var subscriptions = _subscriptions.Where(subscription => subscription.Action == action).ToArray();
-            if (subscriptions.Length == 0) {
-                return;
+            Interlocked.Increment(ref _notifications);
+            if (_options.OnMessage is { } observer) {
+                ObserveTraffic(() => observer(action, data));
             }
 
-            if (!_notifications.Writer.TryWrite(new Notification(connection, data, subscriptions))) {
-                throw new DarkWsClientLimitException("The notification queue is full; reconnect explicitly after refreshing application state.");
-            }
-
-            _notificationTask ??= Task.Run(DispatchNotificationsAsync);
-        }
-    }
-
-    private async Task DispatchNotificationsAsync() {
-        await foreach (var notification in _notifications.Reader.ReadAllAsync().ConfigureAwait(false)) {
-            var token = notification.Connection.Token;
-            foreach (var subscription in notification.Subscriptions) {
-                if (token.IsCancellationRequested || _disposed.IsCancellationRequested) {
-                    break;
-                }
-
-                try {
-                    // Acquire the invocation before leaving the subscription lock; Dispose prevents future acquisitions.
-                    var callback = subscription.Acquire();
-                    if (callback is not null) {
-                        var invocation = callback(notification.Data, token);
-                        Observe(invocation);
-                        await invocation.WaitAsync(token).ConfigureAwait(false);
-                    }
-                } catch (OperationCanceledException) when (token.IsCancellationRequested) { } catch (Exception exception) {
-                    ReportError(exception);
+            foreach (var subscription in _subscriptions.Where(item => item.Action == action).ToArray()) {
+                if (!subscription.Enqueue(connection, data)) {
+                    Interlocked.Increment(ref _subscriptionOverflows);
+                    subscription.Dispose();
+                    ReportError(new DarkWsClientLimitException("Subscription queue is full for " + action));
                 }
             }
         }
@@ -239,7 +240,17 @@ public sealed partial class DarkWsClient {
         }
 
         var change = new DarkWsStateChangedEventArgs(_state, state, reason);
+        if (state == DarkWsClientState.Connected) {
+            Interlocked.Increment(ref _connections);
+            if (_state == DarkWsClientState.Reconnecting) {
+                Interlocked.Increment(ref _reconnections);
+            }
+        }
+
         _state = state;
+        if (_options.Logger is not null) {
+            QueueEvent(() => Log("darkws.client.state", state.ToString()));
+        }
         var handlers = StateChanged;
         if (handlers is not null) {
             QueueEvent(() => {
@@ -256,8 +267,9 @@ public sealed partial class DarkWsClient {
     }
 
     private void ReportError(Exception exception) {
+        Interlocked.Increment(ref _backgroundErrors);
         var handlers = Error;
-        if (handlers is null) {
+        if (handlers is null && _options.Logger is null) {
             return;
         }
 
@@ -265,11 +277,17 @@ public sealed partial class DarkWsClient {
         // dropped instead of growing the event queue. StateChanged events are never dropped.
         if (Interlocked.Increment(ref _queuedErrors) > _options.NotificationQueueCapacity) {
             Interlocked.Decrement(ref _queuedErrors);
+            Interlocked.Increment(ref _droppedErrors);
             return;
         }
 
         QueueEvent(() => {
             Interlocked.Decrement(ref _queuedErrors);
+            Log("darkws.client.error", exception.GetType().Name);
+            if (handlers is null) {
+                return;
+            }
+
             foreach (var @delegate in handlers.GetInvocationList()) {
                 var handler = (EventHandler<DarkWsClientErrorEventArgs>)@delegate;
                 try {
@@ -293,22 +311,57 @@ public sealed partial class DarkWsClient {
         }
     }
 
-    private sealed record Notification(Connection Connection, JsonElement? Data, Subscription[] Subscriptions);
-
     private sealed class Subscription(DarkWsClient owner, string action, Func<JsonElement?, CancellationToken, Task> handler) : IDisposable {
         internal readonly string Action = action;
-        private Func<JsonElement?, CancellationToken, Task>? _handler = handler;
+        private readonly Queue<(Connection Connection, JsonElement? Data)> _queue = new();
+        private readonly CancellationTokenSource _stop = new();
+        private bool _running;
 
-        internal Func<JsonElement?, CancellationToken, Task>? Acquire() {
-            lock (owner._sync) {
-                return _handler;
+        // The owner lock protects queue admission, disposal and worker handoff.
+        internal bool Enqueue(Connection connection, JsonElement? data) {
+            if (_queue.Count >= owner._options.NotificationQueueCapacity) {
+                return false;
+            }
+
+            _queue.Enqueue((connection, data));
+            if (!_running) {
+                _running = true;
+                _ = Task.Run(DispatchAsync);
+            }
+
+            return true;
+        }
+
+        internal void ClearPending() => _queue.Clear();
+
+        private async Task DispatchAsync() {
+            while (true) {
+                (Connection Connection, JsonElement? Data) item;
+                lock (owner._sync) {
+                    if (!_queue.TryDequeue(out item)) {
+                        _running = false;
+                        return;
+                    }
+                }
+
+                using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(item.Connection.Token, _stop.Token);
+                try {
+                    lifetime.Token.ThrowIfCancellationRequested();
+                    var invocation = handler(item.Data, lifetime.Token);
+                    Observe(invocation);
+                    await invocation.WaitAsync(lifetime.Token).ConfigureAwait(false);
+                } catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { } catch (Exception exception) {
+                    owner.ReportError(exception);
+                }
             }
         }
 
         public void Dispose() {
             lock (owner._sync) {
-                _handler = null;
-                owner._subscriptions.Remove(this);
+                if (owner._subscriptions.Remove(this)) {
+                    ClearPending();
+                    Observe(_stop.CancelAsync());
+                }
             }
         }
     }

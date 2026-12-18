@@ -5,12 +5,34 @@ title: Performance and quality
 
 # Performance and quality
 
+## Go and .NET comparison
+
+The local run on 2026-12-18 used identical JSON inputs on Windows x64,
+Ryzen 7 3700X, .NET 10.0.16 and Go 1.27.4. The table shows median milliseconds
+per operation across three runs after the Go broadcast optimization.
+Each run reports the median of five samples of 20 operations each.
+
+| Operation | .NET | Go |
+| --- | ---: | ---: |
+| Broadcast to 100 local recipients | 0.0506 | 0.0682 |
+| Broadcast to 1,000 local recipients | 0.3363 | 0.3227 |
+| Broadcast to 10,000 local recipients | 3.2975 | 1.5855 |
+| Parse 1,000 request envelopes | 4.5301 | 2.0144 |
+
+These tests use counting sinks without network I/O. With a stable audience of
+10,000 recipients, Go allocations dropped from 2.81 to 1.44 MB per broadcast.
+.NET allocated 1.54 MB. A separate Go test with 100 loopback WebSockets
+measured a drop from 0.837 to 0.708 ms per publication. Parsing leaves the
+payload as a Go `json.RawMessage` or .NET `JsonElement`. See the
+[methodology and CSV](https://github.com/Bobsans/DarkWS/blob/main/benchmarks/README.md#go-and-net-comparison).
+The historical measurements below cover the .NET server only.
+
 ## Design choices that matter for throughput
 
 - **One serialization per broadcast.** A broadcast is serialized once and the same
   bytes are written to every recipient.
-- **Concurrent fanout.** Local recipients are written in parallel under one shared
-  deadline, so a slow socket is aborted without holding up the rest.
+- **Concurrent fanout.** Each recipient has an independent write timeout.
+  Go runs up to 32 writes per broadcast in parallel and reuses worker timers.
 - **Bounded work per connection.** A fixed number of concurrent requests and a
   bounded queue keep one busy client from exhausting the server, while heartbeats are
   answered immediately.
@@ -56,41 +78,23 @@ model TLS, slow clients, or handler work.
 
 ## Tests
 
-Every change runs the full suite on .NET 8, 9, and 10:
+Check the [CI workflow](https://github.com/Bobsans/DarkWS/blob/main/.github/workflows/ci.yml) for the current test matrix. Exercise both directions when changing the protocol.
 
-| Suite | Tests |
-| --- | ---: |
-| Server (`DarkWS`) | 193 |
-| .NET client | 56 |
-| Testing package | 29 |
-| Redis backplane (real Redis in Docker) | 27 |
-| Browser client (Vitest) | 161 |
+<CodeExample name="quality/tests" />
 
-Coverage gates fail the build below 90% lines or 80% branches for any package.
-Current coverage:
+The CI workflow also performs these checks.
 
-| Package | Lines | Branches |
-| --- | ---: | ---: |
-| `DarkWS` | 97.6% | 94.3% |
-| `DarkWS.Redis` | 93.2% | 91.7% |
-| `DarkWS.Client` | 96.3% | 92.3% |
-| `DarkWS.Client.DependencyInjection` | 100% | 100% |
-| `DarkWS.Testing` | 100% | 100% |
-| `darkws` | 99.0% | 97.1% |
-
-Besides unit tests, the gate:
-
-- runs the browser client, compiled from source, on Node.js against a real DarkWS
-  server;
-- tests the Redis backplane against StackExchange.Redis 2.13.17 and 3.2.1;
-- packs every NuGet package, checks its XML documentation and symbols, installs it
-  into a clean consumer project, and runs it on all target frameworks;
-- packs the npm package from a clean copy to verify its build;
-- runs a Redis load regression that checks pending work and retained memory under a
+- Runs the browser client, compiled from source, on Node.js against a real DarkWS
+  server.
+- Tests the Redis backplane against StackExchange.Redis 2.13.17 and 3.5.15.
+- Packs every NuGet package, checks its XML documentation and symbols, installs it
+  into a clean consumer project, and runs it on all target frameworks.
+- Packs the npm package from a clean copy to verify its build.
+- Runs a Redis load regression that checks pending work and retained memory under a
   stuck recipient.
 
 ## API stability
 
-Public APIs are tracked with PublicApiAnalyzers: any change to the public surface must
+Public .NET APIs are tracked with PublicApiAnalyzers: any change to the public surface must
 be declared and reviewed, or the build fails. Breaking changes ship only in major
 versions, with migration notes in the changelog and in [Upgrading](upgrading.md).

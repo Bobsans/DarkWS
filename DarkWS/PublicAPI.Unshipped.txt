@@ -1,4 +1,47 @@
 #nullable enable
+DarkWS.DarkWsServer.CaptureSession(string! id, DarkWS.Abstractions.IDarkWsSession? expected = null) -> DarkWS.DarkWsSessionSnapshot?
+DarkWS.DarkWsSessionSnapshot
+DarkWS.DarkWsSessionSnapshot.Session.get -> DarkWS.Abstractions.IDarkWsSession!
+DarkWS.DarkWsSessionSnapshot.TryRefresh(DarkWS.Abstractions.IDarkWsSession! replacement) -> bool
+DarkWS.BroadcastCodec
+static DarkWS.BroadcastCodec.Decode(System.ReadOnlyMemory<byte> bytes) -> DarkWS.BroadcastMessage!
+static DarkWS.BroadcastCodec.Encode(DarkWS.BroadcastMessage! message) -> byte[]!
+DarkWS.DarkWsOptions.MaxConcurrentBroadcastSends.get -> int
+DarkWS.DarkWsOptions.MaxConcurrentBroadcastSends.set -> void
+DarkWS.DarkWsServer
+DarkWS.DarkWsServer.Close() -> void
+DarkWS.DarkWsServer.CloseConnectionAsync(string! id, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+DarkWS.DarkWsServer.ShutdownAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+DarkWS.DarkWsServer.Stats() -> DarkWS.DarkWsServerStats!
+DarkWS.DarkWsServerStats
+DarkWS.DarkWsServerStats.ActiveConnections.get -> long
+DarkWS.DarkWsServerStats.ConnectionsOpened.get -> long
+DarkWS.DarkWsServerStats.ConnectionsClosed.get -> long
+DarkWS.DarkWsServerStats.ActiveRequests.get -> long
+DarkWS.DarkWsServerStats.Requests.get -> long
+DarkWS.DarkWsServerStats.Completed.get -> long
+DarkWS.DarkWsServerStats.Rejected.get -> long
+DarkWS.DarkWsServerStats.Failed.get -> long
+DarkWS.DarkWsServerStats.Canceled.get -> long
+DarkWS.DarkWsServerStats.RequestDuration.get -> System.TimeSpan
+DarkWS.DarkWsServerStats.Malformed.get -> long
+DarkWS.DarkWsServerStats.Busy.get -> long
+DarkWS.DarkWsServerStats.QueueOverflows.get -> long
+DarkWS.DarkWsServerStats.AuthenticationErrors.get -> long
+DarkWS.DarkWsServerStats.AuthenticationRejections.get -> long
+DarkWS.DarkWsServerStats.HookErrors.get -> long
+DarkWS.DarkWsServerStats.Broadcasts.get -> long
+DarkWS.DarkWsServerStats.PublishErrors.get -> long
+DarkWS.DarkWsServerStats.Deliveries.get -> long
+DarkWS.DarkWsServerStats.WriteErrors.get -> long
+DarkWS.DarkWsServerStats.BackplaneReceived.get -> long
+DarkWS.DarkWsServerStats.InvalidBroadcasts.get -> long
+DarkWS.DarkWsServerStats.ShutdownTimeouts.get -> long
+DarkWS.RawDarkWsBackplane
+DarkWS.RawDarkWsBackplane.RawDarkWsBackplane() -> void
+abstract DarkWS.RawDarkWsBackplane.PublishAsync(System.ReadOnlyMemory<byte> bytes, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask
+abstract DarkWS.RawDarkWsBackplane.SubscribeAsync(System.Func<System.ReadOnlyMemory<byte>, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask>! listener, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.ValueTask
+abstract DarkWS.RawDarkWsBackplane.UnsubscribeAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
 DarkWS.DarkWsActionInfo.HasAttribute<T>() -> bool
 DarkWS.DarkWsOptions.EnableCompression.get -> bool
 DarkWS.DarkWsOptions.EnableCompression.set -> void

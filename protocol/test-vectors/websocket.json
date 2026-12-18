@@ -1,0 +1,20 @@
+{
+  "version": "1.0",
+  "exchanges": [
+    { "send": "ping", "receive": ["pong"] },
+    { "send": { "id": "1", "action": "public:get" }, "receive": [{ "id": "1", "data": "public result" }] },
+    { "send": { "id": "@", "action": "public:get" }, "receive": [{ "id": "", "error": "darkws:error:invalid-request" }] },
+    { "send": { "id": "@auth", "action": "public:get" }, "receive": [{ "id": "", "error": "darkws:error:invalid-request" }] },
+    { "send": { "id": "2", "action": "missing:get" }, "receive": [{ "id": "2", "error": "darkws:error:invalid-action" }] },
+    { "send": "auth:", "receive": ["auth:failed"] },
+    { "send": "auth:first", "receive": ["auth:success"] },
+    { "send": { "id": "3", "action": "test:get" }, "receive": [{ "id": "3", "data": "simple get result" }] },
+    { "send": { "id": "4", "action": "test:controlled-error" }, "receive": [{ "id": "4", "error": "rejected", "data": 42 }] },
+    {
+      "send": { "id": "5", "action": "test:broadcast", "data": "hello" },
+      "receive": [{ "id": "@", "action": "hello" }, { "id": "5" }]
+    },
+    { "send": "logout", "receive": ["logout:success"] },
+    { "send": { "id": "6", "action": "test:get" }, "receive": [{ "id": "6", "error": "darkws:error:authorization-required" }] }
+  ]
+}

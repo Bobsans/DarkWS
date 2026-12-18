@@ -1,0 +1,8 @@
+.languages {
+  --ifm-tabs-color-active: #06755e;
+  --ifm-tabs-color-active-border: var(--ifm-tabs-color-active);
+}
+
+[data-theme="dark"] .languages {
+  --ifm-tabs-color-active: #36d5ae;
+}

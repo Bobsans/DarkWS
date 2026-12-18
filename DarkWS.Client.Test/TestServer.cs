@@ -27,12 +27,16 @@ internal sealed class TestServer : IAsyncDisposable {
     internal readonly ConcurrentQueue<string> Queries = new();
     private TestServer(WebApplication app) => _app = app;
 
-    internal static async Task<TestServer> StartAsync(bool darkWs = false, int? httpStatus = null) {
+    internal static async Task<TestServer> StartAsync(bool darkWs = false, int? httpStatus = null, int? concurrency = null) {
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
         if (darkWs) {
-            builder.Services.AddDarkWs().AddHandlersFromAssemblyContaining<EchoHandler>().AddAuthenticator<TestAuthenticator, TestAuthenticator.TestSession>();
+            builder.Services.AddDarkWs(options => {
+                if (concurrency.HasValue) {
+                    options.MaxConcurrentRequestsPerConnection = concurrency.Value;
+                }
+            }).AddHandlersFromAssemblyContaining<EchoHandler>().AddAuthenticator<TestAuthenticator, TestAuthenticator.TestSession>();
         }
 
         var app = builder.Build();
@@ -117,6 +121,16 @@ internal sealed class TestServer : IAsyncDisposable {
 
 [Handler("echo"), AllowAnonymous]
 public sealed class EchoHandler : HandlerBase {
+    // The retry fixture supplies a valid query token only on the next upgrade.
+    [Action("recover")]
+    public IResponse Recover() => Connection.Session is null ? Disconnect() : Ok(42);
+
+    [Action("disconnect")]
+    public IResponse Disconnect() {
+        Connection.Abort();
+        return Ok();
+    }
+
     [Action("value")]
     public IResponse Value(JsonElement? value) => Ok(value);
 

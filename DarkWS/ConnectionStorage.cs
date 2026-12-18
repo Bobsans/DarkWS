@@ -5,6 +5,7 @@ namespace DarkWS;
 /// <summary>Thread-safe local registry with session and group indexes.</summary>
 internal sealed class ConnectionStorage : IDarkWsConnections {
     private readonly object _sync = new();
+    private IReadOnlyCollection<IWebSocketConnection>? _all;
     private readonly Dictionary<string, Entry> _connections = new(StringComparer.Ordinal);
     private readonly Dictionary<string, HashSet<string>> _sessions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, HashSet<string>> _groups = new(StringComparer.Ordinal);
@@ -54,6 +55,7 @@ internal sealed class ConnectionStorage : IDarkWsConnections {
             }
 
             _connections.Remove(connection.Id);
+            _all = null;
             RemoveIndexes(entry);
             return true;
         }
@@ -69,6 +71,34 @@ internal sealed class ConnectionStorage : IDarkWsConnections {
         }
     }
 
+    internal DarkWsSessionSnapshot? CaptureSession(string id, IDarkWsSession? expected) {
+        lock (_sync) {
+            if (!_connections.TryGetValue(id, out var entry) || entry.Connection is not WebSocketConnection connection
+                || !connection.IsOpen || connection.Session is not { } session
+                || (expected is not null && !ReferenceEquals(expected, session))) {
+                return null;
+            }
+            return new DarkWsSessionSnapshot(session, replacement => {
+                if (replacement.GetType() != session.GetType() || replacement.Id != entry.SessionId
+                    || !ReferenceEquals(replacement.User, session.User)) {
+                    return false;
+                }
+                var groups = replacement.Groups.Distinct(StringComparer.Ordinal).ToArray();
+                if (groups.Any(string.IsNullOrWhiteSpace)) {
+                    return false;
+                }
+                lock (_sync) {
+                    if (!connection.IsOpen || !_connections.TryGetValue(id, out var current) || !ReferenceEquals(current, entry)) {
+                        return false;
+                    }
+                    connection.SetSession(replacement);
+                    AddEntry(entry with { Groups = groups });
+                    return true;
+                }
+            });
+        }
+    }
+
     private void AddEntry(Entry entry) {
         var id = entry.Connection.Id;
         if (_connections.Remove(id, out var previous)) {
@@ -76,6 +106,7 @@ internal sealed class ConnectionStorage : IDarkWsConnections {
         }
 
         _connections.Add(id, entry);
+        _all = null;
         if (entry.SessionId is not null) {
             AddIndex(_sessions, entry.SessionId, id);
         }
@@ -88,7 +119,7 @@ internal sealed class ConnectionStorage : IDarkWsConnections {
     /// <summary>Returns a snapshot of every local connection.</summary>
     public IReadOnlyCollection<IWebSocketConnection> GetAll() {
         lock (_sync) {
-            return _connections.Values.Select(entry => entry.Connection).ToArray();
+            return _all ??= Array.AsReadOnly(_connections.Values.Select(entry => entry.Connection).ToArray());
         }
     }
 

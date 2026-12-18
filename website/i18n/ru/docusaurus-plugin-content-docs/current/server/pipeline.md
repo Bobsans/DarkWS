@@ -5,7 +5,8 @@ title: Фильтры и хуки
 
 # Фильтры и хуки
 
-В DarkWS есть четыре точки расширения вокруг запросов и подключений:
+Оба сервера поддерживают четыре точки расширения для запросов и подключений.
+При установке WebSocket-соединения по-прежнему можно использовать HTTP middleware.
 
 | Расширение | Когда выполняется | Типичное применение |
 | --- | --- | --- |
@@ -14,8 +15,8 @@ title: Фильтры и хуки
 | Фильтр действий | Вокруг привязанного обработчика | Проверка прав, валидация, преобразование ошибок |
 | Хуки подключения | При открытии, смене аутентификации и закрытии | Присутствие (presence), очистка ресурсов |
 
-Фильтры и инициализаторы разрешаются из области сообщения, поэтому в них можно
-внедрять scoped-сервисы.
+В ASP.NET Core фильтры и инициализаторы могут получать сервисы из области
+сообщения. В Go каждый запрос получает отдельный `context.Context`.
 
 ## Порядок обработки запроса {#order-of-a-request}
 
@@ -23,33 +24,25 @@ title: Фильтры и хуки
    отправляются на этом этапе, до создания какой-либо области.
 2. Создаётся область сообщения, и запускаются **фильтры запросов**, начиная с внешнего.
 3. Выполняется поиск действия и проверка авторизации; payload привязывается к параметру.
-   Ошибки на этом этапе дают `ErrorResponse`, который видят фильтры запросов.
+   Фильтры запросов видят ошибки, возникшие на этом этапе.
 4. **Инициализаторы области** выполняются в порядке регистрации.
 5. **Фильтры действий** выполняются вокруг обработчика, начиная с внешнего.
 6. Выполняется обработчик, и записывается ответ.
 
 ## Фильтры запросов {#request-filters}
 
-```csharp
-public sealed class MetricsFilter(ILogger<MetricsFilter> logger) : IDarkWsRequestFilter {
-    public async ValueTask<IResponse> InvokeAsync(
-        DarkWsRequestContext context, Func<ValueTask<IResponse>> next) {
-        var started = Stopwatch.GetTimestamp();
-        try {
-            var response = await next();
-            var outcome = response is ErrorResponse error ? error.Error : "ok";
-            logger.LogInformation("{Action} {Outcome} in {Elapsed}",
-                context.ActionName, outcome, Stopwatch.GetElapsedTime(started));
-            return response;
-        } catch (Exception exception) {
-            logger.LogWarning(exception, "{Action} failed", context.ActionName);
-            throw;
-        }
-    }
-}
+<CodeExample name="pipeline/request-filter" />
 
-builder.Services.AddDarkWs().AddRequestFilter<MetricsFilter>();
-```
+<SdkNotes lang="go" />
+
+Зарегистрируйте фильтр через `s.AddRequestFilter`. Он получает ID и имя
+действия, его метаданные, исходный JSON, ID соединения и снимок сессии.
+Для неизвестного действия `req.Action` равен nil. Публичные ошибки можно
+проверять через `errors.As` и `*server.ResponseError`. Если фильтр сразу
+возвращает результат, проверка сессии и разбор аргумента пропускаются.
+Права на конкретное действие проверяйте в фильтре действий.
+
+<SdkNotes lang="csharp" />
 
 Фильтры запросов видят:
 
@@ -61,55 +54,38 @@ builder.Services.AddDarkWs().AddRequestFilter<MetricsFilter>();
 `DarkWsRequestContext` содержит `RequestId`, клиентское `ActionName`, зарегистрированное
 `Action` (или null), `RawPayload`, `Session`, `Services` и `CancellationToken`.
 
+<SdkNotes end />
+
 ## Инициализаторы области {#scope-initializers}
 
-Инициализатор области подготавливает scoped-сервисы до создания обработчика:
+Инициализатор подготавливает данные запроса до запуска фильтров действий.
 
-```csharp
-public sealed class TenantInitializer : IDarkWsScopeInitializer {
-    public ValueTask InitializeAsync(
-        IServiceProvider scopedServices, IDarkWsContextAccessor context, CancellationToken ct) {
-        if (context.Session is AppSession session) {
-            scopedServices.GetRequiredService<TenantContext>().AccountId = session.AccountId;
-        }
-        return ValueTask.CompletedTask;
-    }
-}
+<CodeExample name="pipeline/scope" />
 
-builder.Services.AddScoped<TenantContext>();
-builder.Services.AddDarkWs().AddScopeInitializer<TenantInitializer>();
-```
-
-`context.Action` описывает вызываемое действие.
+В Go верните исходный или дочерний контекст. Его получат следующие
+инициализаторы и обработчик. Для освобождения ресурсов используйте
+`defer` во внешнем фильтре. В C# вызываемое действие доступно через `context.Action`.
 
 ## Фильтры действий {#action-filters}
 
 Фильтры действий оборачивают обработчик после поиска действия, авторизации, привязки и
-инициализаторов. Они выполняются в порядке регистрации, первый — самый внешний:
+инициализаторов. Они выполняются в порядке регистрации, первый — самый внешний.
 
-```csharp
-[AttributeUsage(AttributeTargets.Class | AttributeTargets.Method)]
-public sealed class RequireRoleAttribute(string role) : Attribute {
-    public string Role { get; } = role;
-}
+<CodeExample name="pipeline/action-filter" />
 
-public sealed class RoleFilter : IDarkWsActionFilter {
-    public ValueTask<IResponse> InvokeAsync(
-        DarkWsActionContext context, Func<ValueTask<IResponse>> next) {
-        var required = context.Action.Attributes
-            .Concat(context.Action.HandlerAttributes)
-            .OfType<RequireRoleAttribute>();
-        foreach (var attribute in required) {
-            if (context.Session?.User.IsInRole(attribute.Role) != true) {
-                return ValueTask.FromResult<IResponse>(new ErrorResponse("auth:forbidden"));
-            }
-        }
-        return next();
-    }
-}
+<SdkNotes lang="go" />
 
-builder.Services.AddDarkWs().AddActionFilter<RoleFilter>();
-```
+Задайте метаданные через `SetActionMetadata` после регистрации действия.
+Не изменяйте общие данные во время запросов. В примере функция приложения
+`hasRole` проверяет доверенные данные из `Session.Value`. Поле `action.Payload`
+содержит разобранный аргумент. Используйте его только для чтения.
+Фильтр может сразу вернуть результат либо синхронно вызвать `next(ctx)` один
+раз и проверить или заменить результат. Для публичных ошибок используйте
+`server.Error`. Необработанные ошибки и паники дают общий код ошибки сервера.
+
+<SdkNotes lang="csharp" />
+
+### Контракт фильтра ASP.NET Core
 
 Фильтр может вернуть собственный `IResponse`, не вызывая `next`, либо проверить
 ответ или перехватить исключение из `next`. Вызывайте `next` не более одного раза.
@@ -131,7 +107,20 @@ builder.Services.AddDarkWs().AddActionFilter<RoleFilter>();
 Пользовательские атрибуты, как `RequireRole` выше, — поддерживаемый способ добавить
 декларативную авторизацию, поскольку `[Authorize]` приводит к ошибке регистрации.
 
+<SdkNotes end />
+
 ## Доступ к контексту {#context-accessor}
+
+<SdkNotes lang="go" />
+
+`server.RequestFromContext(ctx)` возвращает снимок запроса и признак его наличия.
+`server.ActionFromContext(ctx)` доступен после разбора аргумента. В хуках
+подключения обе функции возвращают false. Функции `server.ConnectionID(ctx)`,
+`server.SessionFromContext(ctx)`, `server.Self(ctx)` и `server.UpgradeRequest(ctx)`
+работают и в хуках. Последняя возвращает копию HTTP-запроса без тела.
+Не записывайте заголовки и параметры URL в журнал.
+
+<SdkNotes lang="csharp" />
 
 Scoped-сервисы могут внедрить `IDarkWsContextAccessor`, чтобы читать текущий запрос:
 
@@ -147,27 +136,26 @@ Scoped-сервисы могут внедрить `IDarkWsContextAccessor`, чт
 Accessor инициализируется только внутри области сообщения. Чтение из обычного
 HTTP-запроса или из области подключения выбрасывает `InvalidOperationException`.
 
+<SdkNotes end />
+
 ## Хуки подключения {#connection-hooks}
 
-Унаследуйтесь от `DarkWsConnectionHooks` и переопределите нужные методы:
+Зарегистрируйте нужные хуки до начала приёма соединений.
 
-```csharp
-public sealed class PresenceHooks(IBroadcaster broadcaster) : DarkWsConnectionHooks {
-    public override Task OnOpenAsync(IDarkWsContextAccessor context) =>
-        context.Session is AppSession session
-            ? broadcaster.PublishAsync(BroadcastTarget.Group($"account:{session.AccountId}"),
-                "presence:online", new { session.UserId })
-            : Task.CompletedTask;
+<CodeExample name="pipeline/hooks" />
 
-    public override Task OnAuthenticatedAsync(IDarkWsContextAccessor context, IDarkWsSession? previousSession) =>
-        Task.CompletedTask;
+<SdkNotes lang="go" />
 
-    public override Task OnCloseAsync(IDarkWsContextAccessor context) =>
-        Task.CompletedTask;
-}
+`OnOpen` вызывается после регистрации соединения. `OnAuthenticated` получает
+предыдущую сессию и видит новую до отправки подтверждения. Выход и неудачный
+вход со сбросом сессии тоже вызывают этот хук. Если при отказе сервер сохранил
+прежнюю сессию, хук пропускается. Сбой любого из этих хуков завершает соединение.
 
-builder.Services.AddDarkWs().AddConnectionHooks<PresenceHooks>();
-```
+`OnClose` вызывается после удаления соединения. Ожидание завершения отменённых
+действий и хуки закрытия делят один срок `ShutdownTimeout` (по умолчанию 10 с).
+Учитывайте дедлайн контекста. Ошибка одного хука закрытия не мешает вызову остальных.
+
+<SdkNotes lang="csharp" />
 
 | Хук | Когда вызывается |
 | --- | --- |
@@ -183,3 +171,5 @@ builder.Services.AddDarkWs().AddConnectionHooks<PresenceHooks>();
   зависимости получайте через `IServiceScopeFactory`.
 - В `OnCloseAsync` `context.ConnectionAborted` — это дедлайн `ShutdownTimeout`,
   общий с close handshake, поэтому асинхронная очистка может выполняться до его истечения.
+
+<SdkNotes end />

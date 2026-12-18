@@ -6,44 +6,17 @@ title: Introduction
 
 # DarkWS
 
-These pages describe the **5.0.0 source API**. For the released **4.0.0** packages,
-select **4.x** in the version selector; use the examples for your package version.
+DarkWS carries requests, replies and broadcasts over one WebSocket. Run a server in C# or Go and call it from C#, Go or TypeScript. Mix SDKs freely when both ends use the same action names and JSON shapes.
 
-DarkWS is a small request/response protocol over WebSockets for ASP.NET Core
-and browsers. You write handler classes with attributed actions; clients call
-them by name and await typed results over one long-lived connection. The server
-can push broadcasts to every client, one connection, one session, or a set of
-groups, on one instance or many through Redis.
+**[Get started](getting-started.md)** with a complete application, or review the [core concepts](concepts.md). Select a language on any example to change all compatible examples across the site.
 
-```csharp
-[Handler("math")]
-public sealed class MathHandler : HandlerBase {
-    [Action("sum")]
-    public IResponse Sum(SumInput input) => Ok(input.Left + input.Right);
-}
-```
+## Handle a request
 
-```ts
-const total = await client.request<number>("math:sum", { left: 2, right: 3 }); // 5
-```
+<CodeExample name="server/sum" />
 
-## Features
+## Call it from a client
 
-- Request/response correlation over one WebSocket connection, with responses that
-  may arrive out of order.
-- Attribute-based sync and async handlers with a fresh DI scope for every request.
-- Typed application sessions, optional ASP.NET `ISession` access, authentication on
-  connect and re-authentication without reconnecting.
-- Broadcasts to all clients, one connection, one session, or a group union with
-  exclusions.
-- In-memory operation with no extra dependency, and an optional Redis backplane for
-  multi-instance deployments.
-- Action filters, request filters, scope initializers, and connection lifecycle hooks.
-- Bounded per-connection concurrency, message size limits, liveness detection,
-  serialized socket writes, and graceful shutdown.
-- A dependency-free browser client and an async .NET client, both with reconnects,
-  timeouts, and automatic session restoration.
-- A test host that runs handlers through the real server pipeline without sockets.
+<CodeExample name="client/sum" />
 
 ## Packages
 
@@ -55,8 +28,9 @@ const total = await client.request<number>("math:sum", { left: 2, right: 3 }); /
 | `DarkWS.Client.DependencyInjection` | Optional Microsoft DI registration of `IDarkWsClient` |
 | `DarkWS.Testing` | Handler unit tests and registered action tests without sockets |
 | `darkws` (npm) | Dependency-free ESM browser client with TypeScript declarations |
+| `go/v5` | Go server, client and Redis adapter (local checkout before first release) |
 
-All packages share one version number. Upgrade servers and clients together.
+These pages cover the current 5.x source. Official packages share a release version. WebSocket and Redis have independent [protocol versions](protocol.md). Upgrade peers in either order within a protocol major.
 
 ## Requirements
 
@@ -67,11 +41,4 @@ All packages share one version number. Upgrade servers and clients together.
   runs on any runtime with a global `WebSocket`, such as Node.js 22 and later.
 - Native AOT and trimmed publishing are not supported: handler discovery, compiled
   delegates, and JSON serialization use reflection and runtime code generation.
-
-## Where to go next
-
-- [Getting started](getting-started.md) builds a working server and client.
-- [Handlers and actions](server/handlers.md) explains how requests reach your code.
-- [Browser client](clients/browser.md) and [.NET client](clients/dotnet.md) cover
-  the clients.
-- [Protocol](protocol.md) documents the wire format for writing your own client.
+- The Go SDK requires Go 1.24 or newer.

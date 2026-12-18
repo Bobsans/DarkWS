@@ -5,7 +5,7 @@ const repository = "https://github.com/Bobsans/DarkWS";
 
 const config: Config = {
   title: "DarkWS",
-  tagline: "Request/response protocol over WebSockets for ASP.NET Core and browsers",
+  tagline: "WebSocket requests and broadcasts for .NET, Go and TypeScript",
   favicon: "icon.png",
   url: "https://bobsans.github.io",
   baseUrl: "/DarkWS/",
@@ -29,6 +29,8 @@ const config: Config = {
       {
         docs: {
           routeBasePath: "/",
+          sidebarPath: "./sidebars.ts",
+          beforeDefaultRemarkPlugins: [require("./remark-examples")],
           // Create a version on a major release: npm run docusaurus docs:version 5.x
           lastVersion: "current",
           versions: {
@@ -37,7 +39,7 @@ const config: Config = {
           },
           // Generated API pages have no source file to edit.
           editUrl: ({ docPath, locale, version, versionDocsDirPath }) =>
-            docPath.startsWith("api/")
+            docPath.startsWith("api/dotnet/") || docPath.startsWith("api/js/")
               ? undefined
               : locale === "en"
                 ? `${repository}/edit/main/website/${versionDocsDirPath}/${docPath}`
@@ -75,7 +77,7 @@ const config: Config = {
       style: "dark",
       copyright: `MIT License · ${new Date().getFullYear()} Bobsans`,
     },
-    prism: { additionalLanguages: ["csharp", "bash", "json"] },
+    prism: { additionalLanguages: ["csharp", "go", "bash", "json", "nginx"] },
   } satisfies Preset.ThemeConfig,
 };
 

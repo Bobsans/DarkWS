@@ -6,30 +6,24 @@ title: Redis backplane
 # Redis backplane
 
 With several server instances behind a load balancer, a broadcast published on one
-instance must reach clients connected to the others. `DarkWS.Redis` distributes
+instance must reach clients connected to the others. `DarkWS.Redis` and the Go Redis adapter distribute
 broadcasts through Redis Pub/Sub.
 
-```bash
-dotnet add package DarkWS.Redis
-```
+**Redis protocol 1.0** is versioned independently of the WebSocket protocol.
+Enable extensions only when every subscriber on the channel supports them.
+See the [Redis wire specification](https://github.com/Bobsans/DarkWS/blob/main/protocol/redis.md).
 
-Register an `IConnectionMultiplexer` and add Redis with an explicit channel name:
+## Install the adapter
 
-```csharp
-using DarkWS.Redis;
-using StackExchange.Redis;
+<CodeExample name="install/redis" />
 
-var redis = await ConnectionMultiplexer.ConnectAsync(builder.Configuration["Redis"]!);
-builder.Services.AddSingleton<IConnectionMultiplexer>(redis);
+## Attach the backplane
 
-builder.Services
-    .AddDarkWs()
-    .AddHandlersFromAssemblyContaining<Program>()
-    .AddRedis("my-app:production", options => {
-        options.QueueCapacity = 256;
-        options.MaxMessageSizeBytes = 1024 * 1024;
-    });
-```
+Use the same literal channel on each node. A [mixed cluster](../guides/scaling.md) can contain both Go and ASP.NET Core servers. Register the backplane before accepting connections.
+
+<CodeExample name="server/redis" />
+
+## ASP.NET Core
 
 - Use a unique channel per application and environment.
 - Call `AddRedis` once; a second call throws `InvalidOperationException` instead of
@@ -40,7 +34,24 @@ builder.Services
   positive and are copied at registration.
 
 The package requires StackExchange.Redis 2.13.17 or later and is tested against
-2.13.17 and 3.2.1.
+2.13.17 and 3.5.15.
+
+## Go
+
+Install `github.com/Bobsans/DarkWS/go/v5/redis` in your [Go project](./go.md).
+Configure both servers with the same Redis deployment, literal channel,
+session IDs and group names. Before serving the WebSocket endpoint, attach
+the backplane once in the function that runs your HTTP server.
+
+The context limits startup. `UseBackplane` waits for Redis to confirm the
+subscription. `s.Close()` releases it while the application owns `rdb`.
+Use `s.Publish` as usual. A known local connection bypasses Redis. For every
+other target the publishing instance delivers through its own subscription.
+Redis distributes broadcasts only. Each server manages its own sessions.
+
+`darkredis.Options` defaults to 256 queued messages and a 1 MiB envelope limit.
+Inspect `bus.Stats()` for received, rejected, dropped and failed deliveries.
+See the [complete Go example](https://github.com/Bobsans/DarkWS/blob/main/go/README.md#redis-and-mixed-clusters).
 
 ## Delivery guarantees
 
@@ -72,7 +83,8 @@ clients reload from the source of truth.
   publisher serialization, dependency/network buffers, and application allocations
   are outside that queue. Also limit publication rate in the host.
 
-The `DarkWS.Redis` meter exposes counters tagged with `channel`:
+The .NET `DarkWS.Redis` meter and Go `bus.Metrics()` expose counters tagged with `channel`.
+Go returns cumulative snapshots. Omit the `reason` label when `Reason` is empty.
 
 | Instrument | Meaning |
 | --- | --- |
@@ -80,7 +92,12 @@ The `DarkWS.Redis` meter exposes counters tagged with `channel`:
 | `darkws.redis.dropped` | Incoming messages discarded, tagged with `reason=capacity` or `reason=oversize` |
 | `darkws.redis.rejected` | Local publications rejected for exceeding the envelope size limit |
 
-Observe these with `MeterListener` or an OpenTelemetry metrics exporter. A successful
+Both servers also expose `darkws.redis.published`, `darkws.redis.publish_errors` and
+`darkws.redis.delivery_errors`. Configure `darkredis.Options.Logger` for structured
+events. A failing listener affects only that delivery. The channel name appears in
+metric labels, so use a non-sensitive name.
+
+In .NET, observe these with `MeterListener` or an OpenTelemetry metrics exporter. A successful
 publish still means only that Redis accepted the message; it cannot report a
 subscriber's overflow. Size the limits and reload application state when gaps matter.
 
@@ -98,25 +115,7 @@ every instance, including targeted sessions and groups.
 
 ## Wire format
 
-The Redis envelope uses fixed JSON settings, independent of the application's
-`JsonOptions`:
-
-| Field | Meaning |
-| --- | --- |
-| `target` | `0` All, `1` Connection, `2` Session, `3` Group, `4` Groups |
-| `targetId` | Connection, session, or group id; null for All and Groups |
-| `action` | Broadcast action |
-| `data` | Application payload, serialized with the application's `JsonOptions` |
-| `groups` | Group names (Groups only) |
-| `except` | Optional `connectionId` and `sessionId` exclusions (Groups only) |
-
-The numeric targets never change.
-
-Group unions and **every** target with an exclusion use `target: 4`, even for a
-single group. Instances older than 5.0 reject this target and skip delivery rather
-than ignore the exclusion. Upgrade every server sharing a channel before using
-`Groups`, `ExceptConnection`, or `ExceptSession`, or roll out on a new channel.
-Messages without exclusions keep the older single-target format.
+See [Redis protocol 1.0](../redis-protocol.md#wire-format) for targets and exclusions.
 
 ## One subscription
 

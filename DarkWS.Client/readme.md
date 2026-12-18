@@ -44,6 +44,8 @@ var value = await client.RequestWithOptionsAsync<int>("counter:read",
     new DarkWsRequestOptions { Timeout = TimeSpan.FromSeconds(5), ConnectionClosedRetries = 1 });
 ```
 
+Use `SendActionAsync` for one-way actions and `Stats()` for diagnostics. Each subscription has an independent queue. Overflow removes the slow subscription and reports `DarkWsClientLimitException`. Subscribe again and refresh application state.
+
 ## Documentation
 
 - [.NET client](https://bobsans.github.io/DarkWS/clients/dotnet): requests,

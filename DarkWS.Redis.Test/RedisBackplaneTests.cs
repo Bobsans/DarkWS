@@ -16,7 +16,7 @@ using Testcontainers.Redis;
 
 namespace DarkWS.Redis.Test;
 
-public sealed class RedisBackplaneTests {
+public sealed partial class RedisBackplaneTests {
     private RedisContainer _redis = null!;
     private IConnectionMultiplexer _connection = null!;
 
@@ -304,7 +304,12 @@ public sealed class RedisBackplaneTests {
             Assert.That(timer.Elapsed, Is.LessThan(TimeSpan.FromMilliseconds(200)));
         } finally {
             await service.StopAsync(default);
-            await slowPublish;
+            if (useRedis) {
+                await slowPublish;
+            } else {
+                await Assert.ThrowsAsync<TimeoutException>(async () => await slowPublish);
+                Assert.That(slow.IsOpen, Is.False);
+            }
         }
     }
 
@@ -414,8 +419,11 @@ public sealed class RedisBackplaneTests {
             }
             await saturated.Task.WaitAsync(deadline.Token);
             for (var window = 1; window <= 3; window++) {
-                for (var index = 0; index < 200; index++) {
-                    await backplane.PublishAsync(message);
+                // Pipeline publications so the overload test measures subscriber capacity
+                // rather than 600 sequential round trips through the Docker network.
+                for (var batch = 0; batch < 25; batch++) {
+                    await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => backplane.PublishAsync(message).AsTask()))
+                        .WaitAsync(deadline.Token);
                 }
                 var published = 16 + window * 200;
                 while (Volatile.Read(ref received) < published) {
@@ -463,10 +471,15 @@ public sealed class RedisBackplaneTests {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         try {
             for (var window = 0; window < 3; window++) {
-                for (var index = 0; index < 300; index++) {
-                    await broadcaster.PublishAsync(BroadcastTarget.Group("slow"), "load", payload, deadline.Token);
-                    published++;
-                    await Task.Delay(10, deadline.Token);
+                // Sustain 100 messages/s in small bursts even when a Redis round trip exceeds 10 ms.
+                // Keep both the number of messages and the memory/backlog bounds unchanged.
+                for (var batch = 0; batch < 30; batch++) {
+                    var pace = Task.Delay(100, deadline.Token);
+                    var sends = Enumerable.Range(0, 10).Select(_ =>
+                        broadcaster.PublishAsync(BroadcastTarget.Group("slow"), "load", payload, deadline.Token));
+                    await Task.WhenAll(sends).WaitAsync(deadline.Token);
+                    published += 10;
+                    await pace;
                 }
 
                 retained.Add(GC.GetTotalMemory(forceFullCollection: true));

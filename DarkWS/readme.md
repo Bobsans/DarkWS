@@ -17,10 +17,10 @@ using DarkWS;
 using Microsoft.AspNetCore.Authorization;
 
 builder.Services
-    .AddDarkWs()
+    .AddDarkWs(options => options.AllowedOrigins.Add("https://app.example.com"))
     .AddHandlersFromAssemblyContaining<Program>();
 
-app.UseWebSockets(new WebSocketOptions { AllowedOrigins = { "https://app.example.com" } });
+app.UseWebSockets();
 app.MapDarkWs("/ws");
 
 [Handler("math"), AllowAnonymous]

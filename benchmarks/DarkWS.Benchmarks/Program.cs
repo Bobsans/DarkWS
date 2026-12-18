@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Text.Json;
 using DarkWS;
 using DarkWS.Abstractions;
@@ -18,7 +19,9 @@ var envelope = new WireEnvelope(DarkWsProtocol.BroadcastId, "changed", payload);
 var inputBytes = JsonSerializer.SerializeToUtf8Bytes(new WireEnvelope("request", "example:echo", payload), json);
 long consumed = 0;
 
-Console.WriteLine($"# {System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}; samples={samples}; iterations={iterations}; payload_bytes={inputBytes.Length}");
+var requestHash = Convert.ToHexString(SHA256.HashData(inputBytes));
+var broadcastHash = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(envelope, json)));
+Console.WriteLine($"# {System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}; samples={samples}; iterations={iterations}; payload_bytes={inputBytes.Length}; request_sha256={requestHash}; broadcast_sha256={broadcastHash}");
 Console.WriteLine("scenario,recipients,median_ms_per_operation,median_allocated_bytes_per_operation");
 foreach (var count in quick ? new[] { 100 } : new[] { 100, 1000, 10000 }) {
     await MeasureAsync("serialize-per-recipient", count, () => {

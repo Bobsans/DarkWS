@@ -37,4 +37,4 @@ reach your clients: read the delivery and trust notes before production.
 - [Broadcasts](https://bobsans.github.io/DarkWS/server/broadcasts)
 - [Документация на русском](https://bobsans.github.io/DarkWS/ru/server/redis)
 
-Requires StackExchange.Redis 2.13.17 or later; tested with 2.13.17 and 3.2.1.
+Requires StackExchange.Redis 2.13.17 or later; tested with 2.13.17 and 3.5.15.

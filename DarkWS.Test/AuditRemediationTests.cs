@@ -397,7 +397,7 @@ public sealed class AuditRemediationTests {
         var broadcaster = provider.GetRequiredService<IBroadcaster>();
 
         var sends = Enumerable.Range(0, 5).Select(index => broadcaster.PublishAsync(BroadcastTarget.Connection(connection.Id), $"sync-{index}")).ToArray();
-        await Task.WhenAll(sends).WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.ThrowsAsync<TimeoutException>(async () => await Task.WhenAll(sends).WaitAsync(TimeSpan.FromSeconds(2)));
 
         Assert.Multiple(() => {
             Assert.That(socket.WasAborted, Is.True);
@@ -471,7 +471,7 @@ public sealed class AuditRemediationTests {
         await Task.WhenAll(sockets.Select(socket => socket.SendStarted.Task)).WaitAsync(TimeSpan.FromSeconds(2));
         publisher.Cancel();
         gate.SetResult();
-        await broadcast.WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.CatchAsync<OperationCanceledException>(async () => await broadcast.WaitAsync(TimeSpan.FromSeconds(2)));
         Assert.That(sockets.Select(socket => socket.Sent.Count), Is.All.EqualTo(1));
         Assert.That(sockets.Select(socket => socket.WasAborted), Is.All.False);
         foreach (var connection in storage.GetAll()) {
@@ -480,8 +480,8 @@ public sealed class AuditRemediationTests {
     }
 
     [Test]
-    public async Task BroadcastStartsEveryRecipientWithoutWaitingForSlowOnes() {
-        await using var provider = CreateProvider();
+    public async Task BroadcastStartsRecipientsUpToConfiguredConcurrency() {
+        await using var provider = CreateProvider(options => options.MaxConcurrentBroadcastSends = Environment.ProcessorCount + 1);
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var sockets = Enumerable.Range(0, Environment.ProcessorCount + 1).Select(_ => new TestWebSocket { SendBarrier = gate.Task }).ToArray();
         var storage = provider.GetRequiredService<ConnectionStorage>();
@@ -599,7 +599,7 @@ public sealed class AuditRemediationTests {
         var socket = new TestWebSocket();
         storage.Add(new TransportlessConnection());
         storage.Add(CreateConnection(provider, socket));
-        await provider.GetRequiredService<Broadcaster>().DeliverAsync(new BroadcastMessage(BroadcastTargetType.All, null, "changed", null), default).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.ThrowsAsync<TimeoutException>(async () => await provider.GetRequiredService<Broadcaster>().DeliverAsync(new BroadcastMessage(BroadcastTargetType.All, null, "changed", null), default));
         Assert.That(socket.Sent, Has.Count.EqualTo(1));
         Assert.That(provider.GetRequiredService<Probe>().Logs, Has.Some.Contains("Cannot abort"));
         foreach (var connection in storage.GetAll()) {
@@ -697,6 +697,125 @@ public sealed class AuditRemediationTests {
         Assert.That(provider.GetRequiredService<Probe>().Logs.Count(message => message == "Re-authentication failed"), Is.EqualTo(2));
         socket.EnqueueClose();
         await accept.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task GracefulStopDrainsReplyBeforeClosing(bool all) {
+        await using var provider = CreateProvider(o => o.ShutdownTimeout = TimeSpan.FromSeconds(5));
+        var server = provider.GetRequiredService<DarkWsServer>();
+        var probe = provider.GetRequiredService<Probe>();
+        var socket = new TestWebSocket();
+        var connection = CreateConnection(provider, socket);
+        var accept = provider.GetRequiredService<WebSocketHandler>().AcceptAsync(connection);
+        socket.EnqueueReceive("""{"id":"one","action":"audit:stubborn"}""");
+        await probe.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var stopped = all ? server.ShutdownAsync() : server.CloseConnectionAsync(connection.Id);
+        Assert.That(stopped.IsCompleted, Is.False);
+        Assert.That(server.Stats().ActiveRequests, Is.EqualTo(1));
+        socket.EnqueueReceive("""{"id":"two","action":"audit:nullable"}""");
+        probe.Release.TrySetResult();
+        await Task.WhenAll(stopped, accept).WaitAsync(TimeSpan.FromSeconds(4));
+        Assert.That(socket.Sent, Has.Count.EqualTo(1));
+        Assert.That(Encoding.UTF8.GetString(socket.Sent.Single()), Does.Contain("one"));
+        var stats = server.Stats();
+        Assert.That(stats.Completed, Is.EqualTo(1));
+        Assert.That(stats.ActiveConnections, Is.Zero);
+        Assert.That(stats.ConnectionsClosed, Is.EqualTo(1));
+        Assert.That(socket.WasAborted, Is.False);
+        await server.ShutdownAsync();
+    }
+
+    [Test]
+    public async Task GracefulDeadlineForcesUncooperativeAction() {
+        await using var provider = CreateProvider();
+        var server = provider.GetRequiredService<DarkWsServer>();
+        var probe = provider.GetRequiredService<Probe>();
+        var socket = new TestWebSocket();
+        var accept = provider.GetRequiredService<WebSocketHandler>().AcceptAsync(CreateConnection(provider, socket));
+        socket.EnqueueReceive("""{"id":"one","action":"audit:stubborn"}""");
+        await probe.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        try {
+            await Assert.ThrowsAsync<TimeoutException>(async () => await server.ShutdownAsync());
+            Assert.That(socket.WasAborted, Is.True);
+            Assert.That(server.Stats().ShutdownTimeouts, Is.EqualTo(1));
+        } finally {
+            probe.Release.TrySetResult();
+            await accept.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+    }
+
+    [Test]
+    public async Task FanoutLimitBoundsWritesAndReportsPartialFailure() {
+        await using var provider = CreateProvider(o => o.MaxConcurrentBroadcastSends = 2);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sockets = Enumerable.Range(0, 6).Select(_ => new TestWebSocket { SendBarrier = release.Task }).ToArray();
+        sockets[0].SendError = new IOException("write failed");
+        var storage = provider.GetRequiredService<ConnectionStorage>();
+        foreach (var socket in sockets) {
+            storage.Add(CreateConnection(provider, socket));
+        }
+        var delivery = provider.GetRequiredService<Broadcaster>().DeliverAsync(new BroadcastMessage(BroadcastTargetType.All, null, "changed", null), default).AsTask();
+        await UntilAsync(() => sockets.Count(socket => socket.SendStarted.Task.IsCompleted) >= 2);
+        Assert.That(sockets.Count(socket => socket.SendStarted.Task.IsCompleted), Is.EqualTo(2));
+        release.SetResult();
+        await Assert.ThrowsAsync<IOException>(async () => await delivery);
+        var stats = provider.GetRequiredService<DarkWsServer>().Stats();
+        Assert.That(stats.Deliveries, Is.EqualTo(5));
+        Assert.That(stats.WriteErrors, Is.EqualTo(1));
+        foreach (var connection in storage.GetAll()) {
+            connection.Dispose();
+        }
+    }
+
+    private sealed record GroupSession(string Id, ClaimsPrincipal User, IReadOnlyCollection<string> Groups) : IDarkWsSession;
+
+    [Test]
+    public async Task SessionRevisionsRejectStaleGroupUpdatesAndIdentityChanges() {
+        await using var provider = CreateProvider();
+        var storage = provider.GetRequiredService<ConnectionStorage>();
+        var server = provider.GetRequiredService<DarkWsServer>();
+        using var connection = CreateConnection(provider, new TestWebSocket());
+        storage.Add(connection);
+        var session = new GroupSession("user", new ClaimsPrincipal(new ClaimsIdentity([], "test")), ["one"]);
+        storage.SetSession(connection, session);
+        var snapshot = server.CaptureSession(connection.Id, session)!;
+        Assert.That(snapshot.TryRefresh(session with { Id = "other" }), Is.False);
+        Assert.That(snapshot.TryRefresh(session with { Groups = [" "] }), Is.False);
+        Assert.That(snapshot.TryRefresh(session with { Groups = ["two", "two"] }), Is.True);
+        Assert.That(snapshot.TryRefresh(session), Is.False);
+        Assert.That(storage.GetByGroup("one"), Is.Empty);
+        Assert.That(storage.GetByGroup("two"), Has.Count.EqualTo(1));
+        Assert.That(server.CaptureSession(connection.Id, session), Is.Null);
+        var next = server.CaptureSession(connection.Id)!;
+        storage.SetSession(connection, null);
+        Assert.That(next.TryRefresh(session), Is.False);
+    }
+
+    [Test]
+    public async Task ShutdownWaitsForUpgradeAndRejectsLatePublications() {
+        await using var provider = CreateProvider(o => o.ShutdownTimeout = TimeSpan.FromSeconds(5));
+        var server = provider.GetRequiredService<DarkWsServer>();
+        using var upgrade = server.BeginUpgrade()!;
+        var shutdown = server.ShutdownAsync();
+        Assert.That(server.Stopping.IsCancellationRequested, Is.True);
+        Assert.That(server.BeginUpgrade(), Is.Null);
+        Assert.That(shutdown.IsCompleted, Is.False);
+        upgrade.Dispose();
+        await shutdown.WaitAsync(TimeSpan.FromSeconds(2));
+        var broadcaster = provider.GetRequiredService<IBroadcaster>();
+        Assert.Throws<InvalidOperationException>(() => { _ = broadcaster.PublishAsync(BroadcastTarget.All, "late"); });
+    }
+
+    [Test]
+    public async Task HandlerCanRequestOwnGracefulCloseAndReply() {
+        await using var provider = CreateProvider(o => o.ShutdownTimeout = TimeSpan.FromSeconds(5));
+        var socket = new TestWebSocket();
+        var connection = CreateConnection(provider, socket);
+        socket.EnqueueReceive("""{"id":"bye","action":"audit:close-self"}""");
+        await provider.GetRequiredService<WebSocketHandler>().AcceptAsync(connection).WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.That(Encoding.UTF8.GetString(socket.Sent.Single()), Is.EqualTo("""{"id":"bye"}"""));
+        Assert.That(socket.WasAborted, Is.False);
     }
 
     private static ServiceProvider CreateProvider(Action<DarkWsOptions>? configure = null, Action<IServiceCollection>? register = null) {
@@ -826,6 +945,12 @@ public sealed class AuditRemediationTests {
 
         [Action("json-error")]
         public IResponse JsonError() => throw new JsonException("handler failure");
+
+        [Action("close-self")]
+        public async Task<IResponse> CloseSelf() {
+            await Services.GetRequiredService<DarkWsServer>().CloseConnectionAsync(Connection.Id);
+            return Ok();
+        }
 
         [Action("stubborn")]
         public async Task<IResponse> Stubborn() {

@@ -179,8 +179,8 @@ public sealed class BroadcastTests {
         var connection = CreateConnection(socket, "one");
         host.Services.GetRequiredService<ConnectionStorage>().Add(connection);
 
-        await host.Services.GetRequiredService<IBroadcaster>()
-            .PublishAsync(local ? BroadcastTarget.Connection(connection.Id) : BroadcastTarget.All, "updated", new { Value = 1 });
+        await Assert.ThrowsAsync<TimeoutException>(async () => await host.Services.GetRequiredService<IBroadcaster>()
+            .PublishAsync(local ? BroadcastTarget.Connection(connection.Id) : BroadcastTarget.All, "updated", new { Value = 1 }));
 
         Assert.That(socket.WasAborted, Is.True);
         await host.StopAsync();

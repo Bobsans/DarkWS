@@ -1,144 +1,52 @@
 ---
-sidebar_position: 2
 title: Начало работы
 ---
 
 # Начало работы
 
-На этой странице мы соберём сервер ASP.NET Core с одним публичным действием и вызовем его
-из браузера и из .NET.
+Запустите один сервер и любой клиент. Обе реализации предоставляют действие `math:sum` по пути `/ws`. На вход подаётся `{ "left": 2, "right": 3 }`, в ответ приходит `{ "value": 5 }`.
 
-## Установка {#install}
+Выберите язык над любым примером. Остальные примеры переключатся вместе с ним везде, где есть такой SDK. TypeScript доступен только на клиенте.
 
-Сервер:
+## 1. Установите сервер
 
-```bash
-dotnet add package DarkWS
-```
+Для C# создайте пустой проект ASP.NET Core (`dotnet new web`). Для Go 1.24+ создайте модуль (`go mod init example.com/demo`) рядом с каталогом исходников `DarkWS`. До первого релиза Go команды используют локальную копию SDK.
 
-Браузерный клиент:
+<CodeExample name="install/server" />
 
-```bash
-npm install darkws
-```
+## 2. Запустите обработчик
 
-.NET-клиент:
+Замените `Program.cs` и выполните `dotnet run --no-launch-profile` или сохраните `server/main.go` и выполните `go run ./server`. Действие доступно анонимно. Для браузера разрешён адрес `http://127.0.0.1:5173`. Укажите [адрес своего сайта](security.md#cross-site-websocket-hijacking), если он отличается.
 
-```bash
-dotnet add package DarkWS.Client
-```
+<CodeExample name="start/server" />
 
-## Сервер {#server}
+## 3. Установите клиент
 
-Зарегистрируйте DarkWS, добавьте сборку с вашими обработчиками и сопоставьте конечную точку:
+Откройте второй терминал. Используйте отдельный консольный проект (`dotnet new console`), браузерный проект со сборщиком TypeScript или тот же модуль Go.
 
-```csharp
-using DarkWS;
+<CodeExample name="install/client" />
 
-var builder = WebApplication.CreateBuilder(args);
+## 4. Вызовите действие
 
-builder.Services
-    .AddDarkWs()
-    .AddHandlersFromAssemblyContaining<Program>();
+Выполните `dotnet run` для `Program.cs`, откройте страницу с TypeScript в браузере или запустите `go run ./client` для файла `client/main.go`. В консоли должно появиться `5`.
 
-var app = builder.Build();
+<CodeExample name="start/client" />
 
-app.UseWebSockets(new WebSocketOptions { AllowedOrigins = { "https://app.example.com" } });
-app.MapDarkWs("/ws");
+## 5. Уведомите подписчиков
 
-app.Run();
-```
+Замените метод действия или его регистрацию. Теперь каждый вызов отправляет рассылку в дополнение к ответу.
 
-`MapDarkWs` требует `UseWebSockets`. `AllowedOrigins` отклоняет upgrade-запросы с других
-сайтов с кодом 403; оставляйте его всегда, когда используете аутентификацию через cookie (см.
-[Безопасность](security.md#cross-site-websocket-hijacking)).
+<CodeExample name="server/summed" />
 
-Добавьте обработчик. По умолчанию обработчики требуют аутентифицированной сессии, поэтому этот
-помечен `[AllowAnonymous]`:
+Подпишитесь до запроса. Пока вы ждёте события, оставьте клиент подключённым. Фрагмент Go рассчитан на функцию, возвращающую `error`.
 
-```csharp
-using DarkWS;
-using Microsoft.AspNetCore.Authorization;
+<CodeExample name="client/summed" />
 
-[Handler("math"), AllowAnonymous]
-public sealed class MathHandler : HandlerBase {
-    [Action("sum")]
-    public IResponse Sum(SumInput input) => Ok(new SumResult(input.Left + input.Right));
-}
+## 6. Проверьте результат
 
-public sealed record SumInput(int Left, int Right);
-public sealed record SumResult(int Value);
-```
+В C# с `DarkWS.Testing` и NUnit проверьте ответ и рассылку в памяти. В Go вынесите регистрацию в `func registerSum(s *server.Server)` и используйте тестовый HTTP-сервер.
 
-Действие вызывается как `math:sum`: имя обработчика, двоеточие и имя действия.
-По умолчанию JSON следует веб-соглашениям, поэтому payload — `{ "left": 2, "right": 3 }`,
-а результат — `{ "value": 5 }`.
-
-## Браузерный клиент {#browser-client}
-
-```ts
-import DarkWs from "darkws";
-
-const client = new DarkWs({
-  secure: location.protocol === "https:",
-  path: "/ws",
-}).connect();
-
-const result = await client.request<{ value: number }>("math:sum", { left: 2, right: 3 });
-console.log(result.value); // 5
-```
-
-По умолчанию `host` равен `location.host`. Запросы, сделанные до открытия сокета, ждут его.
-Аутентификация, повторные попытки и подписки описаны в разделе [Браузерный клиент](clients/browser.md).
-
-## .NET-клиент {#net-client}
-
-```csharp
-using DarkWS.Client;
-
-await using var client = new DarkWsClient(new Uri("wss://example.com/ws"));
-var result = await client.RequestAsync<SumResult>("math:sum", new { left = 2, right = 3 });
-Console.WriteLine(result.Value); // 5
-```
-
-Первый запрос подключается автоматически. См. [.NET-клиент](clients/dotnet.md).
-
-## Отправка рассылки {#push-a-broadcast}
-
-Обработчики и любой сервис с внедрённым `IBroadcaster` могут публиковать уведомления:
-
-```csharp
-[Action("sum")]
-public async Task<IResponse> SumAsync(SumInput input) {
-    var result = new SumResult(input.Left + input.Right);
-    await PublishAsync(BroadcastTarget.All, "math:summed", result);
-    return Ok(result);
-}
-```
-
-```ts
-client.onAction<{ value: number }>("math:summed", result => {
-  console.log("Someone computed", result.value);
-});
-```
-
-## Тестирование {#test-it}
-
-`DarkWS.Testing` прогоняет действие через настоящий конвейер без сервера:
-
-```csharp
-await using var host = new DarkWsTestHost(builder =>
-    builder.AddHandlersFromAssemblyContaining<MathHandler>());
-var connection = host.CreateConnection();
-
-await host.InvokeAsync(connection, "math:sum",
-    JsonSerializer.SerializeToElement(new { left = 2, right = 3 }), requestId: "1");
-
-// The response is the last message; the math:summed broadcast to All arrives first.
-using var response = JsonDocument.Parse(connection.SentMessages.Last());
-Assert.That(response.RootElement.GetProperty("data").GetProperty("value").GetInt32(), Is.EqualTo(5));
-Assert.That(host.Broadcasts.Single().Action, Is.EqualTo("math:summed"));
-```
+<CodeExample name="start/test" />
 
 ## Дальнейшие шаги {#next-steps}
 

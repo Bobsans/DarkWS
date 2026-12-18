@@ -14,7 +14,7 @@ what to configure for production.
 - Serve the endpoint over **WSS** only.
 - Restrict **origins** when you use cookies.
 - Keep **tokens out of URLs**, or use short-lived tickets.
-- Implement an **authenticator** that validates tokens; the default trusts only the
+- Implement an **authenticator** that validates tokens; the ASP.NET Core default trusts only the
   HTTP identity.
 - Check **domain permissions** in actions or filters.
 - Enforce **session expiry and revocation** yourself.
@@ -30,17 +30,18 @@ socket becomes that user's DarkWS session.
 
 Restrict origins:
 
-```csharp
-app.UseWebSockets(new WebSocketOptions { AllowedOrigins = { "https://app.example.com" } });
-```
+<CodeExample name="server/origins" />
 
-Other origins receive 403 before DarkWS authenticates them. Requests without an
-`Origin` header (non-browser clients) are still accepted. An empty list, the
-`UseWebSockets()` default, allows every origin.
+Both servers check the browser's host and port against the request host by default.
+An explicit `AllowedOrigins` list replaces this check. Entries are complete HTTP or
+HTTPS origins, including the port if present, compared case-insensitively.
+A rejected origin gets HTTP 403 before authentication. Clients without an
+`Origin` header still need to authenticate for protected actions.
 
-If other WebSocket endpoints in the app need different origins, set
-`DarkWsOptions.AllowedOrigins` instead. It applies only to the DarkWS endpoint, is
-compared case-insensitively, and is checked before the authenticator runs.
+In ASP.NET Core, set `DarkWsOptions.AllowedOrigins` before building the app.
+A separate `WebSocketOptions.AllowedOrigins` list can further restrict access.
+If you previously configured only the middleware, copy the permitted cross-site
+origins into DarkWS. Behind a proxy, preserve the original host and port.
 
 ## Tokens in URLs
 

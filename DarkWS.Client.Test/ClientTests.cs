@@ -410,7 +410,7 @@ public sealed class ClientTests {
     }
 
     [Test]
-    public async Task NotificationOverflowStopsReconnectAndDisposeDoesNotWaitForHandler() {
+    public async Task NotificationOverflowOnlyStopsSlowSubscriptionAndDisposeDoesNotWaitForHandler() {
         await using var server = await TestServer.StartAsync();
         await using var client = Client(server, options => {
             options.NotificationQueueCapacity = 1;
@@ -432,7 +432,13 @@ public sealed class ClientTests {
         await TestServer.SendAsync(socket, broadcast);
         await TestServer.SendAsync(socket, broadcast);
         Assert.That(await error.Task.WaitAsync(TimeSpan.FromSeconds(5)), Is.TypeOf<DarkWsClientLimitException>());
-        Assert.That(client.State, Is.EqualTo(DarkWsClientState.Disconnected));
+        Assert.That(client.State, Is.EqualTo(DarkWsClientState.Connected));
+        Assert.That(client.Stats().Subscriptions, Is.Zero);
+        Assert.That(client.Stats().SubscriptionOverflows, Is.EqualTo(1));
+        var delivered = Completion<int>();
+        using var healthy = client.On<int>("n", value => delivered.TrySetResult(value));
+        await TestServer.SendAsync(socket, broadcast);
+        Assert.That(await delivered.Task.WaitAsync(TimeSpan.FromSeconds(5)), Is.EqualTo(1));
         await client.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
         release.TrySetResult(true);
     }

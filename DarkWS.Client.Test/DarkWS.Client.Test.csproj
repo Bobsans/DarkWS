@@ -5,6 +5,8 @@
     <PackageReference Include="NUnit.Analyzers" PrivateAssets="all" />
     <PackageReference Include="NUnit3TestAdapter" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Compile Include="../scripts/interop/GoTest.cs" Link="GoTest.cs" />
+    <None Include="../protocol/test-vectors/clients.json" Link="clients.json" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="../DarkWS/DarkWS.csproj" />
     <ProjectReference Include="../DarkWS.Client.DependencyInjection/DarkWS.Client.DependencyInjection.csproj" />
   </ItemGroup>

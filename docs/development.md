@@ -11,8 +11,35 @@ Run the complete build, test, Redis integration, and coverage gate:
 pwsh ./scripts/test-coverage.ps1
 ```
 
-Docker must be running for Redis integration tests. The gates require at least 90%
-line coverage and 80% branch coverage for every package.
+Docker must be running for Redis integration tests. The .NET and browser gates
+require at least 90% line coverage and 80% branch coverage for every package.
+
+All three client suites consume `protocol/test-vectors/clients.json`. Run `dotnet test DarkWS.Client.Test`, `npm test --prefix packages/darkws` and `go test ./client` (from `go/` for the last command). Update the shared transcript and each adapter together when session, one-way send, notification, reply or counter semantics change.
+
+Install Go 1.24+ for [the Go SDK](../go/README.md). Inside `go/`, run
+`go test ./...`, `go vet ./...` and `go run -mod=readonly ./internal/apicheck`.
+See [public API maintenance](public-api.md#go) for reviewing an intentional
+change. CI also runs the Go race detector. To run the
+live interoperability test from the repository root, use
+`dotnet test DarkWS.Client.Test --filter FullyQualifiedName~GoClientTests`.
+The fixture starts Kestrel on loopback with an ephemeral port per .NET target
+and sets `DARKWS_TEST_ENDPOINT` for the Go test process. Missing Go skips this
+test only outside CI. The same Go client contract runs against the Go server
+in `go test ./...`. The server also replays the shared WebSocket transcript.
+
+Run `npm ci --prefix packages/darkws` and then
+`dotnet test DarkWS.Client.Test --filter FullyQualifiedName~GoServerTests`
+to check the Go server with the .NET client and browser package compiled from
+source. The fixture starts `go/internal/interop/cmd` on a random loopback port,
+checks a group broadcast from Node.js to .NET, then closes the child process's
+stdin. The fixture's test credentials are for loopback tests only.
+
+For the mixed cluster, run
+`dotnet test DarkWS.Redis.Test --filter FullyQualifiedName~GoAndDotNetDeliverBroadcastsThroughRedisAsync`.
+Testcontainers starts Redis, the fixture starts Kestrel and the Go test starts
+a second HTTP server. Six WebSocket connections exercise both directions on
+a unique channel, with an independent Redis observer for routing and duplicate
+checks. CI runs the Redis suite with both supported StackExchange.Redis versions.
 
 The gate also packs all NuGet libraries, verifies documentation/symbols, restores
 them into a consumer with an isolated package cache, and runs it on all target
@@ -33,14 +60,26 @@ PublicApiAnalyzers; see [API maintenance](public-api.md).
 The build uses the exact SDK in `global.json`. Common project settings live in
 `Directory.Build.props`; NuGet versions are centralized in `Directory.Packages.props`.
 
-All packages use one SemVer version. Update every manifest and the npm lockfile with
-one command:
+[version.json](../version.json) is the source of truth. All official packages
+share one SemVer release. The WebSocket and Redis protocols have independent
+major.minor versions. Follow the [compatibility policy](../protocol/compatibility.md)
+when deciding which versions to change.
+
+To update the shared release, .NET properties, npm manifest and lockfile, run
 
 ```powershell
-pwsh ./scripts/set-version.ps1 4.0.0
+pwsh ./scripts/set-version.ps1 5.2.0
+pwsh ./scripts/test-version.ps1
 ```
 
-CI runs `scripts/test-version.ps1` and rejects inconsistent package versions. Release
+The example version is illustrative. Run `set-version.ps1` without arguments
+to sync packages from the manifest. A release bump preserves both protocol
+versions. For a wire change, edit the affected protocol key in the manifest,
+update its specification heading, JSON test vectors and both website locales,
+and record migration guidance. Run `dotnet test DarkWS.Test --filter FullyQualifiedName~ProtocolVectorTests`
+to verify the fixtures against the implementation.
+
+CI runs `scripts/test-version.ps1` and rejects inconsistent versions. Release
 tags must use the matching `vX.Y.Z` form, including an optional SemVer prerelease
 suffix such as `v3.0.0-rc.1`.
 
@@ -69,8 +108,12 @@ One-time registry setup:
 
 For each release:
 
-1. Run `scripts/set-version.ps1` and commit the version change.
-2. Create a GitHub Release using the matching `vX.Y.Z` tag.
+1. For a major bump, update the Go module path and imports first. Run
+   `scripts/set-version.ps1` and commit the version change.
+2. Push both `vX.Y.Z` and `go/vX.Y.Z` on that commit. The latter publishes the
+   Go module by tag. Create one GitHub Release using the root `vX.Y.Z` tag.
+   The workflow checks both tags point at the same commit before publishing
+   NuGet and npm packages.
 3. The release workflow validates the tag and runs every test and coverage gate in a
    `verify` job that has no publishing permission; the gate packs, inspects, and
    installs the packages it keeps as artifacts. A separate `publish` job in the
@@ -89,6 +132,14 @@ The Docusaurus site in `website/` is built and deployed to GitHub Pages by
 commands, translations, and versioning. Pages exist in English (`website/docs`) and
 Russian (`website/i18n/ru/...`); update both when behavior changes.
 
+### Dependency updates
+
+Dependabot checks GitHub Actions, NuGet, both npm projects and the Go module
+weekly. Keep the published Redis dependency at its minimum and test the newer
+client in the CI matrix. Review Go module constraints against Go 1.24 before
+raising the version limits in `.github/dependabot.yml`. Upgrade TypeScript in
+`website/` only when TypeDoc supports that compiler version.
+
 ### Website dependency checks
 
 Run `npm ci --prefix website`, `npm audit --prefix website`,
@@ -102,9 +153,8 @@ Real loopback sockets and the browser SDK check startup, presence, reconnect,
 logout/replacement, and anonymous connections; the HTML input name is checked too.
 Docs CI runs this gate before generating and building the site.
 
-The website overrides `serialize-javascript` to 7.0.5 for the CommonJS consumers
-`copy-webpack-plugin` and `css-minimizer-webpack-plugin`. Its Node >=20 requirement
-matches Docusaurus 3.10.2 and the site's engine; CI uses Node 24. This fixes
+The website overrides `serialize-javascript` to 7.1.3 for the CommonJS consumers
+`copy-webpack-plugin` and `css-minimizer-webpack-plugin`. CI uses Node 24. This fixes
 [GHSA-5c6j-r48x-rmvq](https://github.com/advisories/GHSA-5c6j-r48x-rmvq) and
 [GHSA-qj8w-gfj5-8c6v](https://github.com/advisories/GHSA-qj8w-gfj5-8c6v).
 
@@ -115,11 +165,12 @@ The scoped override to uuid 11.1.1 retains its CommonJS export and also removes
 that vulnerable version from the lockfile. Recheck the overrides when Docusaurus
 updates its dependency ranges.
 
-The 30 September 2026 audit's 21 affected dependency nodes were propagated from
-two leaf packages and three advisories. These are conditional website build-tool
-risks, not 21 separate DarkWS server vulnerabilities; the runtime SDK has no npm
-dependencies. Keep Docusaurus 3.10.2 rather than applying the unrelated downgrade
-suggested by `npm audit fix --force`.
+The Docs workflow runs `npm audit` without advisory exceptions. TypeDoc uses
+an override for `minimatch`. The site also pins `css-what` for CSS selectors
+and `websocket-driver` for SockJS and Faye. These overrides go beyond some
+upstream dependency ranges. Check both locales and the development server when
+changing them. Remove each override when the upstream ranges allow a patched
+version. The browser SDK has no runtime npm dependencies.
 
 The performance page quotes a benchmark run and the current test counts and coverage;
 refresh them from `benchmarks/results/` and the coverage gate output before a release.

@@ -20,6 +20,17 @@ public interface IDarkWsClient : IDisposable, IAsyncDisposable {
     /// <summary>Skip backoff or replace an opening socket. A ready connection is kept.</summary>
     Task ReconnectAsync(CancellationToken cancellationToken = default) => ConnectAsync(cancellationToken);
 
+    /// <summary>Read current gauges and cumulative counters across connection cycles.</summary>
+    DarkWsClientStats Stats() => throw new NotSupportedException();
+
+#pragma warning disable RS0026 // Omitted data and explicit null have different wire representations.
+    /// <summary>Write an action without waiting for a response or retrying.</summary>
+    Task SendActionAsync(string action, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+    /// <summary>Write an action with an explicit payload without waiting for a response.</summary>
+    Task SendActionAsync(string action, object? payload, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+#pragma warning restore RS0026
     /// <summary>Write a JSON value or a raw text string without waiting for a response.</summary>
     Task SendAsync(object? data, bool jsonify = true, CancellationToken cancellationToken = default) => throw new NotSupportedException();
 

@@ -2,6 +2,7 @@ using DarkWS.Abstractions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 
 namespace DarkWS;
 
@@ -22,7 +23,8 @@ public static class DarkWsServiceCollectionExtensions {
             options.Configure(configure);
         }
 
-        options.Validate(value => value.MaxMessageSizeBytes > 0, "MaxMessageSizeBytes must be positive")
+        options.Validate(value => value.MaxConcurrentBroadcastSends > 0, "MaxConcurrentBroadcastSends must be positive")
+            .Validate(value => value.MaxMessageSizeBytes > 0, "MaxMessageSizeBytes must be positive")
             .Validate(value => value.MaxConcurrentRequestsPerConnection is > 0 and <= int.MaxValue - WebSocketHandler.CommandReserve,
                 "MaxConcurrentRequestsPerConnection must be positive and leave capacity for four reserved command places")
             .Validate(value => IsValidTimeout(value.KeepAliveInterval), "KeepAliveInterval must be a positive timer duration")
@@ -44,6 +46,10 @@ public static class DarkWsServiceCollectionExtensions {
         services.TryAddSingleton<InMemoryDarkWsBackplane>();
         services.TryAddSingleton<IDarkWsBackplane>(provider =>
             provider.GetRequiredService<InMemoryDarkWsBackplane>());
+        services.TryAddSingleton(provider => new DarkWsServer(
+            provider.GetRequiredService<IOptions<DarkWsOptions>>(),
+            provider.GetRequiredService<IDarkWsBackplane>(),
+            provider.GetRequiredService<ConnectionStorage>()));
         services.TryAddSingleton<Broadcaster>();
         services.TryAddSingleton<IBroadcaster>(provider => provider.GetRequiredService<Broadcaster>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, DarkWsBackplaneHostedService>());

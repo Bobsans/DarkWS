@@ -1,5 +1,4 @@
 using System.Diagnostics.Metrics;
-using System.Text.Json;
 using System.Threading.Channels;
 using DarkWS.Abstractions;
 using Microsoft.Extensions.Logging;
@@ -19,7 +18,9 @@ internal sealed class RedisDarkWsBackplane(
     private static readonly Counter<long> _rejected = _meter.CreateCounter<long>("darkws.redis.rejected", "{message}");
     private readonly RedisChannel _channel = RedisChannel.Literal(redisOptions.Channel);
     private readonly KeyValuePair<string, object?> _channelTag = new("channel", redisOptions.Channel);
-    private static readonly JsonSerializerOptions _jsonOptions = CreateJsonOptions();
+    private static readonly Counter<long> _published = _meter.CreateCounter<long>("darkws.redis.published", "{message}");
+    private static readonly Counter<long> _publishErrors = _meter.CreateCounter<long>("darkws.redis.publish_errors", "{message}");
+    private static readonly Counter<long> _deliveryErrors = _meter.CreateCounter<long>("darkws.redis.delivery_errors", "{message}");
     private readonly SemaphoreSlim _subscriptionLock = new(1, 1);
     private Action<RedisChannel, RedisValue>? _subscription;
     private Channel<RedisValue>? _subscriptionQueue;
@@ -33,12 +34,18 @@ internal sealed class RedisDarkWsBackplane(
         ArgumentNullException.ThrowIfNull(message);
         cancellationToken.ThrowIfCancellationRequested();
         // UTF-8 bytes go to Redis as they are, without a UTF-16 string in between.
-        var json = JsonSerializer.SerializeToUtf8Bytes(message, _jsonOptions);
+        var json = BroadcastCodec.Encode(message);
         if (json.Length > redisOptions.MaxMessageSizeBytes) {
             _rejected.Add(1, _channelTag);
             throw new ArgumentException("The serialized Redis broadcast exceeds MaxMessageSizeBytes.", nameof(message));
         }
-        await connection.GetSubscriber().PublishAsync(_channel, json);
+        try {
+            await connection.GetSubscriber().PublishAsync(_channel, json);
+            _published.Add(1, _channelTag);
+        } catch {
+            _publishErrors.Add(1, _channelTag);
+            throw;
+        }
     }
 
     public async ValueTask SubscribeAsync(
@@ -139,20 +146,13 @@ internal sealed class RedisDarkWsBackplane(
     private async Task HandleMessageAsync(RedisValue message, Func<BroadcastMessage, CancellationToken, ValueTask> listener, CancellationToken cancellationToken) {
         try {
             cancellationToken.ThrowIfCancellationRequested();
-            var broadcast = JsonSerializer.Deserialize<BroadcastMessage>((byte[])message!, _jsonOptions);
-            if (broadcast is not null) {
-                await listener(broadcast, cancellationToken);
-            }
+            var broadcast = BroadcastCodec.Decode((byte[])message!);
+            await listener(broadcast, cancellationToken);
         } catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) {
             logger.LogDebug("Redis broadcast delivery cancelled on {Channel}", _channel);
         } catch (Exception error) {
-            logger.LogWarning(error, "Invalid DarkWS Redis message on {Channel}", _channel);
+            _deliveryErrors.Add(1, _channelTag);
+            logger.LogWarning(error, "DarkWS Redis message validation or delivery failed on {Channel}", _channel);
         }
-    }
-
-    private static JsonSerializerOptions CreateJsonOptions() {
-        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
-        options.MakeReadOnly(populateMissingResolver: true);
-        return options;
     }
 }

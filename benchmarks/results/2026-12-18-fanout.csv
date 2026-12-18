@@ -1,0 +1,44 @@
+# DOTNET_TieredCompilation=0
+# .NET 10.0.16; samples=5; iterations=20; payload_bytes=364; request_sha256=2CB0BE870C68E7B7EF47351DE917575E2DDF216913E036C6CBBA3449F6156CDD; broadcast_sha256=DCE934D120221A07E52575872919FBB0397462ADA7D160B116D10C6689921A28
+# go1.27.4; samples=5; iterations=20; payload_bytes=364; request_sha256=2CB0BE870C68E7B7EF47351DE917575E2DDF216913E036C6CBBA3449F6156CDD; broadcast_sha256=DCE934D120221A07E52575872919FBB0397462ADA7D160B116D10C6689921A28
+run,scenario,recipients,dotnet_ms,go_ms,dotnet_bytes,go_bytes
+before,serialize-per-recipient,100,0.1615,0.1228,39220,51318
+before,serialize-once,100,0.0026,0.0019,1204,698
+before,in-memory-fanout,100,0.0327,0.1232,17764,33365
+before,serialize-per-recipient,1000,1.6673,1.1996,384820,512538
+before,serialize-once,1000,0.0043,0.0033,1204,698
+before,in-memory-fanout,1000,0.2657,1.0153,155647,285419
+before,serialize-per-recipient,10000,17.2372,16.9355,3840820,5124970
+before,serialize-once,10000,0.0192,0.0202,1204,629
+before,in-memory-fanout,10000,3.4175,11.4005,1542088,2807497
+before,parse-1000-requests,1,4.7693,2.1080,984027,384495
+after-1,serialize-per-recipient,100,0.1905,0.1184,39220,51386
+after-1,serialize-once,100,0.0029,0.0021,1204,629
+after-1,in-memory-fanout,100,0.0506,0.0714,17764,15912
+after-1,serialize-per-recipient,1000,1.9475,1.5338,384820,512533
+after-1,serialize-once,1000,0.0045,0.0037,1204,698
+after-1,in-memory-fanout,1000,0.3750,0.3320,155647,147056
+after-1,serialize-per-recipient,10000,18.8207,15.2579,3840820,5124992
+after-1,serialize-once,10000,0.0198,0.0200,1204,629
+after-1,in-memory-fanout,10000,3.7035,1.5855,1542088,1442744
+after-1,parse-1000-requests,1,4.6711,2.0819,984027,384495
+after-2,serialize-per-recipient,100,0.1561,0.1393,39220,51320
+after-2,serialize-once,100,0.0027,0.0021,1204,629
+after-2,in-memory-fanout,100,0.0537,0.0682,17764,16029
+after-2,serialize-per-recipient,1000,1.9545,1.3412,384820,512538
+after-2,serialize-once,1000,0.0038,0.0033,1204,698
+after-2,in-memory-fanout,1000,0.3363,0.2971,155647,147730
+after-2,serialize-per-recipient,10000,19.3089,15.6046,3840820,5125116
+after-2,serialize-once,10000,0.0203,0.0203,1204,698
+after-2,in-memory-fanout,10000,2.7152,2.0456,1542088,1442674
+after-2,parse-1000-requests,1,4.4394,2.0144,984027,384495
+after-3,serialize-per-recipient,100,0.1532,0.1221,39220,51320
+after-3,serialize-once,100,0.0033,0.0022,1204,698
+after-3,in-memory-fanout,100,0.0374,0.0660,17764,16142
+after-3,serialize-per-recipient,1000,1.5631,1.2491,384820,512533
+after-3,serialize-once,1000,0.0037,0.0038,1204,698
+after-3,in-memory-fanout,1000,0.2571,0.3227,155647,147263
+after-3,serialize-per-recipient,10000,16.2411,12.6092,3840820,5125107
+after-3,serialize-once,10000,0.0206,0.0189,1204,698
+after-3,in-memory-fanout,10000,3.2975,1.3642,1542088,1442931
+after-3,parse-1000-requests,1,4.5301,1.5435,984027,384495

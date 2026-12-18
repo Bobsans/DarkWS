@@ -31,11 +31,14 @@ public sealed class DarkWsOptions {
     /// <summary>Transport PONG deadline on .NET 9 and later. Default 30 seconds; unused on .NET 8.</summary>
     public TimeSpan KeepAliveTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>Pending-read deadline on .NET 8. Default 2 minutes; data fragments reset it. Idle clients must send application traffic.</summary>
+    /// <summary>Pending-read deadline on every runtime. Default 2 minutes; data fragments reset it. Idle clients must send application traffic.</summary>
     public TimeSpan ReceiveIdleTimeout { get; set; } = TimeSpan.FromMinutes(2);
 
     /// <summary>Write deadline after the connection's send lock is acquired; time spent queued behind other messages of the same connection is not counted. Default 30 seconds; expiration aborts the connection.</summary>
     public TimeSpan SendTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Maximum simultaneous recipient writes per local broadcast. Default 32.</summary>
+    public int MaxConcurrentBroadcastSends { get; set; } = 32;
 
     /// <summary>Per-recipient broadcast write deadline after the connection's send lock is acquired; time spent queued behind other messages of the same connection is not counted. Default 10 seconds; expiration aborts that recipient.</summary>
     public TimeSpan BroadcastSendTimeout { get; set; } = TimeSpan.FromSeconds(10);
@@ -46,7 +49,7 @@ public sealed class DarkWsOptions {
     /// <summary>Shared deadline for cancellation, close hooks, and handshake. Default 10 seconds; uncooperative tasks retain resources until completion.</summary>
     public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
-    /// <summary>Browser origins allowed to open the DarkWS endpoint, such as https://app.example.com, compared case-insensitively. A listed-out Origin gets HTTP 403 before authentication; requests without an Origin header (non-browser clients) are accepted. Default empty accepts every origin, so cookie-authenticated apps must set it or WebSocketOptions.AllowedOrigins.</summary>
+    /// <summary>Browser origins allowed to open the DarkWS endpoint, such as https://app.example.com, compared case-insensitively. A listed-out Origin gets HTTP 403 before authentication; requests without an Origin header (non-browser clients) are accepted. An empty list requires a matching host and port.</summary>
     public IList<string> AllowedOrigins { get; } = new List<string>();
 
     /// <summary>Connection token query parameter. Default token; must not be blank.</summary>

@@ -5,6 +5,7 @@ import DarkWs, {
   type DarkWsOptions,
 } from "../src/dark-ws.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import contract from "../../../protocol/test-vectors/clients.json";
 
 class MockWebSocket {
   static readonly CONNECTING = 0;
@@ -91,6 +92,67 @@ describe("DarkWs", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it.each(contract.sessions)("runs the shared client transcript %j", async session => {
+    const logger = vi.fn();
+    const client = createClient({
+      authenticationToken: () => "fixture", requireAuthentication: !session.allowAnonymous,
+      strictProtocol: false, disableHeartbeat: true, reconnect: false, logger,
+    });
+    const observed = vi.fn();
+    client.onAction(contract.action, observed);
+    const queued = client.request("queued");
+    const outcome = session.reply === "auth:failed" ? expect(queued).rejects.toThrow("auth:failed") : queued;
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(socket.sent).toEqual(["auth:fixture"]);
+    socket.serverMessage(contract.beforeAuth);
+    socket.serverText(session.reply);
+    await vi.advanceTimersByTimeAsync(0);
+    if (session.reply === "auth:success") socket.serverMessage({ id: JSON.parse(socket.sent[1] as string).id });
+    await outcome;
+    expect(observed).not.toHaveBeenCalled();
+    expect(client.state).toBe(session.ready ? "connected" : "disconnected");
+    expect(logger).toHaveBeenCalled();
+    expect(JSON.stringify(logger.mock.calls)).not.toContain("fixture");
+    if (session.ready) {
+      for (const text of contract.ignored) socket.serverText(text);
+      socket.serverMessage(contract.afterAuth);
+      expect(observed).toHaveBeenCalledExactlyOnceWith(contract.expected);
+      const ids = new Set<string>();
+      for (const item of contract.oneWay) {
+        await client.sendAction(item.action, item.data);
+        const { id, ...message } = JSON.parse(socket.sent.at(-1) as string);
+        expect(message).toEqual(item);
+        expect(id).toBeTruthy();
+        ids.add(id);
+      }
+      expect(ids.size).toBe(contract.oneWay.length);
+      const baseline = client.stats();
+      for (const item of contract.requests) {
+        const result = client.request(item.action, undefined, { requireData: true });
+        await vi.advanceTimersByTimeAsync(0);
+        socket.serverMessage({ id: JSON.parse(socket.sent.at(-1) as string).id, ...item.reply });
+        if ("error" in item.reply) await expect(result).rejects.toThrow(item.reply.error);
+        else if ("data" in item.reply) await expect(result).resolves.toEqual(item.reply.data);
+        else await expect(result).rejects.toThrow("Missing response data");
+      }
+      const stats = client.stats();
+      expect({ ...stats, requests: stats.requests - baseline.requests, requestErrors: stats.requestErrors - baseline.requestErrors })
+        .toMatchObject(contract.stats);
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(socket.sent).not.toContain("ping");
+      const drop = client.request(contract.disconnect.action);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(JSON.parse(socket.sent.at(-1) as string).action).toBe(contract.disconnect.action);
+      socket.serverClose();
+      await expect(drop).rejects.toMatchObject({ sent: contract.disconnect.sent });
+      await expect(client.request("stopped", undefined, { retry: { connectionClosed: 1 } })).rejects.toMatchObject({ sent: false });
+      expect(MockWebSocket.instances.length > 1).toBe(contract.disconnect.reopen);
+    }
+    client.dispose();
   });
 
   it.each([{}, { requestTimeout: undefined }])("keeps the default request deadline with %j", async options => {
@@ -1042,6 +1104,7 @@ describe("DarkWs", () => {
       action: "client:sync",
       ...(data === undefined ? {} : { data }),
     };
+    MockWebSocket.instances[0].open();
     MockWebSocket.instances[0].serverMessage(notification);
 
     expect(received).toEqual([notification]);
@@ -1064,6 +1127,7 @@ describe("DarkWs", () => {
     const socket = MockWebSocket.instances[0];
     const listener = vi.fn();
     client.onAction("client:sync", listener);
+    socket.open();
     socket.serverMessage({ id: "@", action: "other", data });
     socket.serverMessage({ id: "@", action: "Client:Sync", data });
     socket.serverMessage({ id: "request-id", action: "client:sync", data });
@@ -1084,11 +1148,13 @@ describe("DarkWs", () => {
     first();
     first();
     const socket = MockWebSocket.instances[0];
+    socket.open();
     socket.serverMessage({ id: "@", action: "count", data: 1 });
     expect(received).toEqual([1]);
     socket.serverClose();
     client.reconnect();
     const next = MockWebSocket.instances[1];
+    next.open();
     next.serverMessage({ id: "@", action: "count", data: 2 });
     expect(received).toEqual([1, 2]);
     second();
@@ -1556,7 +1622,7 @@ describe("DarkWs", () => {
       client.reset(true);
     });
 
-    it("bounds notifications and releases the next connection from a stalled callback", async () => {
+    it("isolates a stalled subscriber without interrupting other traffic", async () => {
       const client = createClient({ notificationQueueCapacity: 1 }).connect();
       const errors = vi.fn();
       client.on("clientError", errors);
@@ -1576,12 +1642,13 @@ describe("DarkWs", () => {
       expect(signals[0].aborted).toBe(true);
       await vi.advanceTimersByTimeAsync(500);
       expect(MockWebSocket.instances).toHaveLength(1);
-      client.connect();
-      const second = MockWebSocket.instances[1];
-      second.open();
-      second.serverMessage(update);
-      expect(signals).toHaveLength(2);
-      expect(signals[1].aborted).toBe(false);
+      expect(client.connected).toBe(true);
+      expect(client.stats()).toMatchObject({ subscriptions: 0, subscriptionOverflows: 1 });
+      const healthy = vi.fn();
+      client.onAction("update", healthy);
+      first.serverMessage(update);
+      expect(healthy).toHaveBeenCalledOnce();
+      expect(signals).toHaveLength(1);
       client.dispose();
     });
 

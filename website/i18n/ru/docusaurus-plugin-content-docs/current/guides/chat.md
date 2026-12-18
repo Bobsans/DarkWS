@@ -4,116 +4,38 @@ title: Создаём чат
 
 # Создаём чат
 
-В этом руководстве создаётся небольшая чат-комната: пользователи выбирают ник, видят недавнюю историю,
-отправляют сообщения и видят, кто входит и выходит. Используются типизированные сессии, группы,
-рассылки, хуки соединения, браузерный клиент и тест.
+Установите пакеты из [быстрого старта](../getting-started.md). Оба сервера поддерживают имена участников, историю из 50 сообщений и рассылки. Версия ASP.NET Core дополнительно сообщает о входе и выходе участников.
+
+В Go объедините четыре серверных фрагмента Go в `server/main.go`. В C# разнесите типы по файлам, добавьте нужные импорты `DarkWS` и `DarkWS.Abstractions`, а запуск поместите в `Program.cs`.
 
 ## Сессия и аутентификатор {#session-and-authenticator}
 
 Каждое соединение вступает в группу `chat`. Для демо токен — это просто
 ник; настоящее приложение проверяет здесь токен.
 
-```csharp
-using System.Security.Claims;
-using DarkWS.Abstractions;
-
-public sealed record ChatSession(string Id, ClaimsPrincipal User, string Name) : IDarkWsSession {
-    public IReadOnlyCollection<string> Groups => ["chat"];
-}
-
-public sealed class NicknameAuthenticator : IDarkWsAuthenticator {
-    public ValueTask<IDarkWsSession?> AuthenticateAsync(
-        HttpContext context, string? token, CancellationToken cancellationToken) {
-        if (string.IsNullOrWhiteSpace(token) || token.Length > 32) {
-            return ValueTask.FromResult<IDarkWsSession?>(null);
-        }
-        var user = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, token)], "nickname"));
-        return ValueTask.FromResult<IDarkWsSession?>(new ChatSession(Guid.NewGuid().ToString("N"), user, token));
-    }
-}
-```
+<CodeExample name="chat/session" />
 
 ## История {#history}
 
-Singleton хранит последние 50 сообщений:
+Храните последние 50 сообщений в общем для всех соединений потокобезопасном хранилище.
 
-```csharp
-public sealed record ChatMessage(string Author, string Text, DateTimeOffset SentAt);
-
-public sealed class ChatHistory {
-    private readonly object _lock = new();
-    private readonly Queue<ChatMessage> _messages = new();
-
-    public void Add(ChatMessage message) {
-        lock (_lock) {
-            _messages.Enqueue(message);
-            if (_messages.Count > 50) _messages.Dequeue();
-        }
-    }
-
-    public ChatMessage[] Latest() {
-        lock (_lock) return [.. _messages];
-    }
-}
-```
+<CodeExample name="chat/history" />
 
 При нескольких экземплярах сервера храните историю в общем хранилище, например в базе данных.
 
 ## Обработчик {#handler}
 
-```csharp
-using DarkWS;
-
-[Handler("chat")]
-public sealed class ChatHandler(ChatHistory history) : HandlerBase<ChatSession> {
-    [Action("history")]
-    public IResponse History() => Ok(history.Latest());
-
-    [Action("send")]
-    public async Task<IResponse> SendAsync(SendInput input) {
-        if (string.IsNullOrWhiteSpace(input.Text) || input.Text.Length > 500) {
-            return Error("chat:invalid-text");
-        }
-        var message = new ChatMessage(Session.Name, input.Text.Trim(), DateTimeOffset.UtcNow);
-        history.Add(message);
-        await PublishAsync(BroadcastTarget.Group("chat"), "chat:message", message);
-        return Ok();
-    }
-}
-
-public sealed record SendInput(string Text);
-```
+<CodeExample name="chat/actions" />
 
 Отправитель тоже получает `chat:message`, поэтому все клиенты отображают сообщения одинаково.
 Чтобы вместо этого отображать сообщение отправителя локально, добавьте к цели
-`.ExceptConnection(Connection.Id)`.
+`.ExceptConnection(Connection.Id)` / `.ExceptConnection(server.ConnectionID(ctx))`.
 
-## Присутствие {#presence}
+## Присутствие в ASP.NET Core {#presence}
 
-Хуки соединения сообщают о входе и выходе:
+Этот дополнительный хук доступен в C#. В Go пропустите этот шаг.
 
-```csharp
-public sealed class PresenceHooks(IBroadcaster broadcaster) : DarkWsConnectionHooks {
-    public override Task OnOpenAsync(IDarkWsContextAccessor context) =>
-        Announce(context, context.Session as ChatSession, "chat:joined");
-
-    public override async Task OnAuthenticatedAsync(IDarkWsContextAccessor context, IDarkWsSession? previousSession) {
-        if (previousSession?.Id == context.Session?.Id) return;
-        await Announce(context, previousSession as ChatSession, "chat:left");
-        await Announce(context, context.Session as ChatSession, "chat:joined");
-    }
-
-    public override Task OnCloseAsync(IDarkWsContextAccessor context) =>
-        Announce(context, context.Session as ChatSession, "chat:left");
-
-    private Task Announce(IDarkWsContextAccessor context, ChatSession? session, string action) =>
-        session is not null
-            ? broadcaster.PublishAsync(
-                BroadcastTarget.Group("chat").ExceptConnection(context.Connection.Id),
-                action, new { session.Name }, context.ConnectionAborted)
-            : Task.CompletedTask;
-}
-```
+<CodeExample name="chat/presence" />
 
 Присутствие учитывает и аутентификацию при upgrade, и последующий браузерный
 `authenticationToken`. Logout объявляет уход прежней сессии, замена — уход перед
@@ -122,77 +44,17 @@ public sealed class PresenceHooks(IBroadcaster broadcaster) : DarkWsConnectionHo
 
 ## Program {#program}
 
-```csharp
-using DarkWS;
+<CodeExample name="chat/server" />
 
-var builder = WebApplication.CreateBuilder(args);
+## Подключение клиента {#browser}
 
-builder.Services.AddSingleton<ChatHistory>();
-builder.Services
-    .AddDarkWs()
-    .AddHandlersFromAssemblyContaining<ChatHandler>()
-    .AddAuthenticator<NicknameAuthenticator, ChatSession>()
-    .AddConnectionHooks<PresenceHooks>();
+Запустите сервер по адресу `http://127.0.0.1:5000`. Консольные клиенты отправляют приветствие. Браузерный клиент отправляет введённый текст и обновляет историю после переподключения.
 
-var app = builder.Build();
+<CodeExample name="chat/client" />
 
-app.UseDefaultFiles();
-app.UseStaticFiles();
-app.UseWebSockets(new WebSocketOptions { AllowedOrigins = { "https://localhost:5001" } });
-app.MapDarkWs("/ws");
+### Разметка для браузера
 
-app.Run();
-```
-
-## Браузер {#browser}
-
-```ts
-import DarkWs from "darkws";
-
-type ChatMessage = { author: string; text: string; sentAt: string };
-
-const name = prompt("Your nickname")?.trim() || "guest";
-const list = document.querySelector("#messages")!;
-const form = document.querySelector<HTMLFormElement>("#send")!;
-const input = form.querySelector("input")!;
-
-const chat = new DarkWs({
-  secure: location.protocol === "https:",
-  path: "/ws",
-  authenticationToken: () => name,
-});
-
-function line(text: string) {
-  const item = document.createElement("li");
-  item.textContent = text;
-  list.append(item);
-}
-
-chat.onAction<ChatMessage>("chat:message", m => line(`${m.author}: ${m.text}`));
-chat.onAction<{ name: string }>("chat:joined", p => line(`${p.name} joined`));
-chat.onAction<{ name: string }>("chat:left", p => line(`${p.name} left`));
-
-// "open" fires after authentication, on the first connection and after every reconnect.
-chat.on("open", async event => {
-  if (!chat.isCurrentSocket(event)) return;
-  const history = await chat.request<ChatMessage[]>("chat:history");
-  list.replaceChildren();
-  history.forEach(m => line(`${m.author}: ${m.text}`));
-});
-
-chat.on("sessionRestoreFailed", () => {
-  chat.close();
-  alert("This nickname was rejected.");
-});
-
-form.addEventListener("submit", async event => {
-  event.preventDefault();
-  await chat.request("chat:send", { text: input.value });
-  input.value = "";
-});
-
-chat.connect();
-```
+Поместите разметку в `wwwroot/index.html` и подключите собранный TypeScript-модуль после формы. Откройте страницу в двух вкладках и отправьте сообщение.
 
 ```html
 <ul id="messages"></ul>
@@ -204,29 +66,11 @@ chat.connect();
 
 ## Тест {#test}
 
-```csharp
-[Test]
-public async Task SendBroadcastsToTheRoom() {
-    await using var host = new DarkWsTestHost(builder => {
-        builder.Services.AddSingleton<ChatHistory>();
-        builder.AddHandlersFromAssemblyContaining<ChatHandler>();
-    });
-    var alice = host.CreateConnection(Session("alice"));
-    var bob = host.CreateConnection(Session("bob"));
+Для C# используйте NUnit и `DarkWS.Testing`. В Go сохраните `server/chat_test.go` и выполните `go test ./server`.
 
-    await host.InvokeAsync(alice, "chat:send",
-        JsonSerializer.SerializeToElement(new { text = "hi" }), requestId: "1");
-
-    Assert.That(host.Broadcasts.Single().Action, Is.EqualTo("chat:message"));
-    using var received = JsonDocument.Parse(bob.SentMessages.Single());
-    Assert.That(received.RootElement.GetProperty("data").GetProperty("text").GetString(), Is.EqualTo("hi"));
-}
-
-private static ChatSession Session(string name) => new(
-    name, new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, name)], "test")), name);
-```
+<CodeExample name="chat/test" />
 
 ## Масштабирование {#scaling-out}
 
-Чтобы запустить несколько экземпляров, добавьте [Redis backplane](../server/redis.md) и перенесите
+Чтобы запустить несколько экземпляров, добавьте [Redis backplane](scaling.md) и перенесите
 историю в общее хранилище. Код обработчика, хуков и браузера не меняется.

@@ -54,9 +54,13 @@ public sealed class SuccessResponse : IResponse {
     }
 }
 
+internal interface IErrorResponse {
+    string Error { get; }
+}
+
 /// <summary>Writes an error code and optional typed details to the client.</summary>
 /// <param name="error">Stable error code.</param>
-public class ErrorResponse(string error) : IResponse {
+public class ErrorResponse(string error) : IResponse, IErrorResponse {
     private readonly string _error = ValidateError(error);
 
     /// <summary>Gets the stable error code sent to the client.</summary>
@@ -77,7 +81,7 @@ public class ErrorResponse(string error) : IResponse {
 /// <summary>Writes an error code and optional typed details to the client.</summary>
 /// <param name="error">Stable error code.</param>
 /// <param name="details">Typed details sent to the client.</param>
-public sealed class ErrorResponse<T>(string error, T details) : IResponse {
+public sealed class ErrorResponse<T>(string error, T details) : IResponse, IErrorResponse {
     private readonly string _error = ErrorResponse.ValidateError(error);
 
     /// <summary>Gets the stable error code sent to the client.</summary>

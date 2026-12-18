@@ -5,36 +5,23 @@ title: Обработчики и действия
 
 # Обработчики и действия
 
-Обработчик — это класс, помеченный `[Handler(name)]` и унаследованный от `HandlerBase`.
+Дайте каждому действию уникальное имя. В Go зарегистрируйте функцию через `server.Handle`. В ASP.NET Core зарегистрируйте класс с атрибутами. В обоих примерах действия `message:get` и `message:count` обращаются к хранилищу сообщений приложения.
+
+В ASP.NET Core обработчик — это класс, помеченный `[Handler(name)]` и унаследованный от `HandlerBase`.
 Его публичные методы с атрибутом `[Action(name)]` являются действиями. Клиент вызывает
 действие по составному имени `handler:action`.
 
-```csharp
-using DarkWS;
-
-[Handler("message")]
-public sealed class MessageHandler(MessageService messages) : HandlerBase {
-    [Action("get")]
-    public async Task<IResponse> GetAsync(Guid id, CancellationToken cancellationToken) {
-        var message = await messages.FindAsync(id, cancellationToken);
-        return message is null ? Error("message:not-found") : Ok(message);
-    }
-
-    [Action("count")]
-    public IResponse Count() => Ok(messages.Count);
-}
-```
+<CodeExample name="server/messages" />
 
 ## Регистрация {#registration}
 
+В Go поместите приведённые выше регистрации в `registerMessages`. Повторное имя вызывает панику. `server.NoData` обозначает отсутствие входных данных или результата. Отсутствующее поле и JSON `null` дают указателю значение `nil`. Различить их можно через `json.RawMessage`. Публичные ошибки возвращайте через `server.Error`. Остальные ошибки и паники дают `darkws:error:request-failed`. При закрытии сокета учитывайте `ctx.Done()`.
+
 Регистрируйте обработчики при добавлении DarkWS:
 
-```csharp
-builder.Services
-    .AddDarkWs()
-    .AddHandlersFromAssemblyContaining<Program>()
-    .AddHandlersFromAssembly(typeof(ExternalHandler).Assembly);
-```
+<CodeExample name="server/registration" />
+
+### ASP.NET Core
 
 При регистрации сборка сканируется на классы с `[Handler]`, и каждое действие проверяется.
 Некорректные объявления приводят к ошибке при запуске: `InvalidOperationException`
@@ -96,7 +83,7 @@ builder.Services
 
 ## Результаты {#results}
 
-Возвращайте один из хелперов:
+В Go верните `(result, nil)` для передачи данных или `(server.NoData{}, nil)` для подтверждения. В таблице приведены соответствующие методы C#.
 
 | Хелпер | Ответ в протоколе |
 | --- | --- |
@@ -119,15 +106,9 @@ builder.Services
 
 ## Ошибки {#errors}
 
-Выбросьте `ErrorResponseException` из любого места цепочки вызовов, чтобы вернуть
-контролируемую ошибку:
+Для передачи стабильного кода и публичных подробностей в C# используйте `ErrorResponseException`, в Go верните `server.Error`.
 
-```csharp
-if (!await permissions.CanEditAsync(Session.UserId, id)) {
-    throw new ErrorResponseException("message:forbidden");
-}
-throw new ErrorResponseException<ValidationDetails>("message:invalid", details);
-```
+<CodeExample name="server/errors" />
 
 Любое другое исключение логируется как ошибка, и на него отвечается
 `darkws:error:request-failed`. Его сообщение никогда не отправляется клиенту. Чтобы создать
@@ -138,16 +119,9 @@ throw new ErrorResponseException<ValidationDetails>("message:invalid", details);
 
 ## Авторизация {#authorization}
 
-По умолчанию обработчики требуют аутентифицированной сессии. Пометьте обработчик или
-отдельное действие `[AllowAnonymous]`, чтобы сделать его публичным:
+По умолчанию для вызова действия нужна сессия. Разрешите анонимный доступ явно через `[AllowAnonymous]` или `server.AllowAnonymous`.
 
-```csharp
-[Handler("system"), AllowAnonymous]
-public sealed class SystemHandler : HandlerBase {
-    [Action("ping")]
-    public IResponse Ping() => Ok(new { ServerTime = DateTimeOffset.UtcNow });
-}
-```
+<CodeExample name="server/public" />
 
 Вызов защищённого действия без сессии возвращает
 `darkws:error:authorization-required`.

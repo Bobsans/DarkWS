@@ -52,6 +52,8 @@ the socket by default. Set `requireAuthentication: false` only if anonymous
 fallback is appropriate. After logout, sign in explicitly with
 `authenticate(token)` to enable that provider again.
 
+Use `sendAction()` for one-way actions and `stats()` for diagnostics. Each `onActionAsync` subscription has an independent queue. Overflow removes that subscription and emits `clientError`. Subscribe again and refresh state. After a drop with `reconnect: false`, call `connectAsync()` explicitly.
+
 ## Documentation
 
 - [Browser client](https://bobsans.github.io/DarkWS/clients/browser): requests,

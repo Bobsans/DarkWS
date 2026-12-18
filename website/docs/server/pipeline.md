@@ -5,7 +5,8 @@ title: Filters and hooks
 
 # Filters and hooks
 
-DarkWS has four extension points around requests and connections:
+Both servers have four extension points around requests and connections.
+HTTP middleware still handles the initial WebSocket upgrade.
 
 | Extension | Runs | Typical use |
 | --- | --- | --- |
@@ -14,8 +15,8 @@ DarkWS has four extension points around requests and connections:
 | Action filter | Around the bound handler | Permission checks, validation, error mapping |
 | Connection hooks | On open, authentication change, and close | Presence, cleanup |
 
-Filters and initializers are resolved from the message scope, so they can inject
-scoped services.
+ASP.NET Core resolves filters and initializers from the message scope. Go
+passes a separate `context.Context` through each request.
 
 ## Order of a request
 
@@ -23,33 +24,24 @@ scoped services.
    before any scope exists.
 2. A message scope is created and **request filters** start, outermost first.
 3. The action is looked up and authorization is checked; the payload is bound.
-   Failures here produce an `ErrorResponse` seen by request filters.
+   Request filters see the resulting error if any check fails.
 4. **Scope initializers** run in registration order.
 5. **Action filters** run, outermost first, around the handler.
 6. The handler runs and the response is written.
 
 ## Request filters
 
-```csharp
-public sealed class MetricsFilter(ILogger<MetricsFilter> logger) : IDarkWsRequestFilter {
-    public async ValueTask<IResponse> InvokeAsync(
-        DarkWsRequestContext context, Func<ValueTask<IResponse>> next) {
-        var started = Stopwatch.GetTimestamp();
-        try {
-            var response = await next();
-            var outcome = response is ErrorResponse error ? error.Error : "ok";
-            logger.LogInformation("{Action} {Outcome} in {Elapsed}",
-                context.ActionName, outcome, Stopwatch.GetElapsedTime(started));
-            return response;
-        } catch (Exception exception) {
-            logger.LogWarning(exception, "{Action} failed", context.ActionName);
-            throw;
-        }
-    }
-}
+<CodeExample name="pipeline/request-filter" />
 
-builder.Services.AddDarkWs().AddRequestFilter<MetricsFilter>();
-```
+<SdkNotes lang="go" />
+
+Register with `s.AddRequestFilter`. The request includes the ID, action name,
+optional action metadata, raw JSON, connection ID and session snapshot.
+`req.Action` is nil for an unknown action. Inspect public errors with
+`errors.As` and `*server.ResponseError`. A filter that returns immediately
+skips authorization and binding, so put permission checks in action filters.
+
+<SdkNotes lang="csharp" />
 
 Request filters see:
 
@@ -61,55 +53,37 @@ Request filters see:
 `DarkWsRequestContext` carries `RequestId`, the client's `ActionName`, the registered
 `Action` (or null), `RawPayload`, `Session`, `Services`, and `CancellationToken`.
 
+<SdkNotes end />
+
 ## Scope initializers
 
-A scope initializer prepares scoped services before the handler is created:
+A scope initializer prepares per-request state before action filters run.
 
-```csharp
-public sealed class TenantInitializer : IDarkWsScopeInitializer {
-    public ValueTask InitializeAsync(
-        IServiceProvider scopedServices, IDarkWsContextAccessor context, CancellationToken ct) {
-        if (context.Session is AppSession session) {
-            scopedServices.GetRequiredService<TenantContext>().AccountId = session.AccountId;
-        }
-        return ValueTask.CompletedTask;
-    }
-}
+<CodeExample name="pipeline/scope" />
 
-builder.Services.AddScoped<TenantContext>();
-builder.Services.AddDarkWs().AddScopeInitializer<TenantInitializer>();
-```
-
-`context.Action` describes the action being invoked.
+In Go, return the supplied context or a child derived from it. The next
+initializer and the action receive that context. Use an outer filter with
+`defer` for resources that need cleanup. In C#, `context.Action` describes the action.
 
 ## Action filters
 
 Action filters wrap the handler after lookup, authorization, binding, and
-initializers. They run in registration order, the first one outermost:
+initializers. They run in registration order, the first one outermost.
 
-```csharp
-[AttributeUsage(AttributeTargets.Class | AttributeTargets.Method)]
-public sealed class RequireRoleAttribute(string role) : Attribute {
-    public string Role { get; } = role;
-}
+<CodeExample name="pipeline/action-filter" />
 
-public sealed class RoleFilter : IDarkWsActionFilter {
-    public ValueTask<IResponse> InvokeAsync(
-        DarkWsActionContext context, Func<ValueTask<IResponse>> next) {
-        var required = context.Action.Attributes
-            .Concat(context.Action.HandlerAttributes)
-            .OfType<RequireRoleAttribute>();
-        foreach (var attribute in required) {
-            if (context.Session?.User.IsInRole(attribute.Role) != true) {
-                return ValueTask.FromResult<IResponse>(new ErrorResponse("auth:forbidden"));
-            }
-        }
-        return next();
-    }
-}
+<SdkNotes lang="go" />
 
-builder.Services.AddDarkWs().AddActionFilter<RoleFilter>();
-```
+Use `SetActionMetadata` after registering the action. Keep shared metadata
+immutable. The example uses the application's `hasRole` function to check
+trusted claims in `Session.Value`. `action.Payload` is the decoded argument.
+Treat it as read-only. Either return a result or call `next(ctx)` synchronously
+once. You may inspect or replace the result. Use `server.Error` for public
+failures. Unhandled errors and panics produce the configured generic error.
+
+<SdkNotes lang="csharp" />
+
+### ASP.NET Core filter contract
 
 A filter may return its own `IResponse` without calling `next`, or inspect the
 response or catch the exception from `next`. Call `next` at most once.
@@ -131,7 +105,20 @@ A marker attribute without values needs no scan of both lists:
 Custom attributes such as `RequireRole` above are the supported way to add
 declarative authorization, since `[Authorize]` fails registration.
 
+<SdkNotes end />
+
 ## Context accessor
+
+<SdkNotes lang="go" />
+
+`server.RequestFromContext(ctx)` returns a request snapshot and a boolean.
+`server.ActionFromContext(ctx)` becomes available after binding. Both return
+false inside connection hooks. `server.ConnectionID(ctx)`,
+`server.SessionFromContext(ctx)`, `server.Self(ctx)` and
+`server.UpgradeRequest(ctx)` also work in hooks. The upgrade request is a copy
+without a body. Avoid logging its headers and query parameters.
+
+<SdkNotes lang="csharp" />
 
 Scoped services can inject `IDarkWsContextAccessor` to read the current request:
 
@@ -147,27 +134,26 @@ Scoped services can inject `IDarkWsContextAccessor` to read the current request:
 The accessor is initialized only inside a message scope. Reading it from an ordinary
 HTTP request or from the connection scope throws `InvalidOperationException`.
 
+<SdkNotes end />
+
 ## Connection hooks
 
-Derive from `DarkWsConnectionHooks` and override what you need:
+Register the callbacks you need before accepting sockets.
 
-```csharp
-public sealed class PresenceHooks(IBroadcaster broadcaster) : DarkWsConnectionHooks {
-    public override Task OnOpenAsync(IDarkWsContextAccessor context) =>
-        context.Session is AppSession session
-            ? broadcaster.PublishAsync(BroadcastTarget.Group($"account:{session.AccountId}"),
-                "presence:online", new { session.UserId })
-            : Task.CompletedTask;
+<CodeExample name="pipeline/hooks" />
 
-    public override Task OnAuthenticatedAsync(IDarkWsContextAccessor context, IDarkWsSession? previousSession) =>
-        Task.CompletedTask;
+<SdkNotes lang="go" />
 
-    public override Task OnCloseAsync(IDarkWsContextAccessor context) =>
-        Task.CompletedTask;
-}
+`OnOpen` runs after registration. `OnAuthenticated` sees the new session
+and receives the previous one before the command is acknowledged. Logout and
+failed authentication that clears a session invoke it too. Keeping the old
+session after a rejection skips it. Failure in either hook stops the connection.
 
-builder.Services.AddDarkWs().AddConnectionHooks<PresenceHooks>();
-```
+`OnClose` runs after removal. Waiting for canceled actions and running close
+hooks share one `ShutdownTimeout` (10 seconds by default). Observe the hook's
+context deadline. An error in one close hook leaves subsequent hooks enabled.
+
+<SdkNotes lang="csharp" />
 
 | Hook | When |
 | --- | --- |
@@ -183,3 +169,5 @@ Rules for hooks:
   short-lived dependencies through `IServiceScopeFactory`.
 - In `OnCloseAsync`, `context.ConnectionAborted` is the `ShutdownTimeout` deadline
   shared with the close handshake, so async cleanup can run until it expires.
+
+<SdkNotes end />

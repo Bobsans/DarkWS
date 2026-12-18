@@ -7,6 +7,8 @@ export {
 } from "./dark-ws.js";
 export type {
   DarkWsEvents,
+  DarkWsState,
+  DarkWsStats,
   DarkWsOptions,
   DarkWsRequest,
   DarkWsRequestOptions,

@@ -8,6 +8,46 @@ include migration guidance before a release is published.
 
 ### Added
 
+- ASP.NET Core server counters, graceful shutdown, revision-checked group
+  updates and a raw backplane adapter. Go adds payload codecs, transport
+  heartbeat settings, direct text writes and optional anonymous fallback.
+- Both servers support `MaxConcurrentBroadcastSends` (32 by default).
+  Go now uses the same bounded intake, request queue and command reserve as .NET.
+- Shared client transcript, per-client statistics and diagnostic hooks, one-way action sends and heartbeat controls across .NET, TypeScript and Go.
+
+- Go testing host for in-process action calls, direct scopes and broadcast
+  capture. Added a public Go API snapshot to CI and release checks, plus
+  a repeatable comparison of the Go and .NET microbenchmarks.
+- Go server, client and Redis diagnostics with optional structured logging
+  and cumulative statistics. Redis metric names and labels match DarkWS.Redis.
+- Typed Go backplanes, a validated broadcast JSON codec and an adapter for
+  existing byte transports. Go rejects ambiguous routing envelopes with
+  duplicate or unknown routing fields. Keep application fields inside `data`.
+- Go local connection snapshots and indexed session and group lookups.
+  Refresh group membership without reauthentication. Stale snapshots cannot
+  overwrite newer sessions. Added graceful per-socket and server shutdown
+  with deadlines and a forced close fallback.
+- Go server request filters, scope initializers, action filters and connection
+  hooks. Handlers can inspect request IDs, action metadata, the bound argument,
+  the session snapshot and the HTTP upgrade request through their context.
+- Go action and per-call request policies with independent retry budgets,
+  reply deadlines, retry jitter and dynamic query parameters. Retries are
+  opt-in. Added typed subscriptions and one-way JSON, text and action writes.
+- Go client lifecycle controls with lazy `New`, shared `Connect`, explicit
+  `Reconnect`, reusable `Disconnect`, state changes and background errors.
+  Added close deadlines, timeout stages, connection status details and
+  request IDs and actions on response errors.
+- Go Redis backplane compatible with ASP.NET Core. Mixed-cluster tests cover
+  bidirectional delivery, overlapping groups, exclusions, payload presence,
+  queue limits and the local connection shortcut.
+- Go HTTP server with typed actions, session authentication, bounded request
+  handling and targeted local broadcasts. Integration tests exercise all three
+  clients and cross-client group delivery.
+- Go client with typed requests, broadcasts, session restoration and text
+  heartbeats. Go integration tests connect to the ASP.NET Core server on
+  .NET 8, 9 and 10.
+- Shared release manifest and independent WebSocket and Redis 1.0 specifications
+  with executable test vectors. Existing connections and messages are unchanged.
 - .NET client per-action and per-call reply deadlines and opt-in retries with
   separate budgets for connection loss and reply timeout. Each attempt gets a
   fresh id. Use retries only for idempotent actions. Added `PendingRequestCount`,
@@ -21,6 +61,13 @@ include migration guidance before a release is published.
 
 ### Fixed
 
+- Go dial failures omit endpoint credentials and token provider messages.
+  Logout suppresses automatic login even if its acknowledgement is lost.
+  HTTP 401/403 and oversized inbound messages stop reconnect attempts.
+- Canceling a Go request during a write preserves other calls. Unmatched
+  session acknowledgements and legacy control replies are ignored.
+- A Go Redis listener can close its own subscription. Close stops intake
+  and cancels in-flight listeners without waiting for them to return.
 - The browser client ignores queued messages from replaced sockets and after an
   explicit close or disposal. Previously a late `auth:success`, `auth:failed`, or
   `logout:success` could settle a command on the new connection, and stale
@@ -28,6 +75,28 @@ include migration guidance before a release is published.
 
 ### Changed
 
+- Copy permitted cross-site origins into DarkWS `AllowedOrigins`. An empty
+  list now requires matching host and port in ASP.NET Core. Keep application
+  heartbeats enabled. All runtimes enforce the 2-minute read idle timeout.
+- Handle local write errors from `PublishAsync`. Other recipients may already
+  have received the event. Cancellation stops scheduling further recipients.
+- Put custom Redis fields inside `data`. Both servers reject incomplete,
+  duplicate or unknown routing keys. WebSocket and Redis versions remain 1.0.
+
+- Each buffered subscription now has its own queue. On overflow, subscribe again and refresh state. Synchronize shared state if callbacks used to depend on cross-subscription ordering.
+- After a drop with browser reconnect disabled, explicitly call `connectAsync()`. Go retries temporary initial connection failures by default. Use `DisableReconnect` to fail immediately. Login and logout reply deadlines start after sending. Broadcasts during automatic login are ignored. Use dedicated session methods instead of raw text for authentication and logout.
+
+- Go broadcasts reuse timers across recipients and cache the list for
+  `All()` until the local connections change. Workers claim deliveries
+  directly and keep independent write deadlines. No migration is needed.
+- Go heartbeats wait for inactivity and reconnect delays are randomized.
+  `Done()` tracks the current connection cycle. After an explicit restart,
+  read the new Done channel. Use `Close()` for final subscription cleanup.
+- Go `RequestTimeout` now starts after sending. Use a context deadline to
+  bound the entire call. `SendTimeout` includes queueing and defaults to
+  30 seconds. Manual authentication and logout share the pending limit.
+  Use pointer types for optional arguments and nullable results. A null
+  result for an ordinary scalar now returns a decoding error.
 - Both clients now default to a 60-second reply timeout and a separate 30-second
   authentication and logout deadline. For the previous .NET behavior, set
   `RequestTimeout = TimeSpan.FromMinutes(5)` and `ControlTimeout = null`.

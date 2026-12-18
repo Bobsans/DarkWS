@@ -1,14 +1,13 @@
 ---
-sidebar_position: 2
-title: Authentication and sessions
+title: Authentication
 ---
 
-# Authentication and sessions
+# Authentication
 
 A DarkWS session is an immutable object attached to a connection. It carries the
 user, a session id used for [session broadcasts](broadcasts.md), and the groups the
 connection belongs to. A connection without a session is anonymous and can call only
-`[AllowAnonymous]` actions.
+`[AllowAnonymous]` or `server.AllowAnonymous` actions.
 
 A session is set in two places:
 
@@ -17,6 +16,18 @@ A session is set in two places:
 2. **By command.** The client sends the text command `auth:<token>` over the open
    socket to sign in or refresh credentials, and `logout` to sign out, without
    reconnecting.
+
+## Validate credentials
+
+Use the [session types](sessions.md) from the next page. Supply your own token validator. Return an empty session reference to allow anonymous access. In Go an error during upgrade rejects the request with HTTP 401.
+
+<CodeExample name="server/authenticator" />
+
+Register the authenticator once, before accepting requests.
+
+<CodeExample name="server/register-auth" />
+
+A duplicate `AddAuthenticator` throws `InvalidOperationException`. Without `Authenticate`, Go accepts anonymous connections only. A failed `auth:` clears the current session by default. See [client authentication](../clients/authentication.md) for restoring credentials.
 
 ## Default: the ASP.NET identity
 
@@ -29,74 +40,6 @@ that stays stable for the connection.
 This default authenticator trusts only the HTTP identity. It does not validate
 `auth:<token>` commands: while the user is authenticated, any token succeeds with the
 same identity. Register your own authenticator to validate tokens.
-
-## Typed sessions
-
-Define a session with your domain data:
-
-```csharp
-using System.Security.Claims;
-using DarkWS.Abstractions;
-
-public sealed record AppSession(
-    string Id,
-    ClaimsPrincipal User,
-    Guid AccountId,
-    Guid UserId
-) : IDarkWsSession {
-    public IReadOnlyCollection<string> Groups =>
-        [$"account:{AccountId}", $"user:{UserId}"];
-}
-```
-
-Implement `IDarkWsAuthenticator`. Return a session to accept, or null to leave the
-connection anonymous:
-
-```csharp
-public sealed class AppAuthenticator(TokenValidator tokens) : IDarkWsAuthenticator {
-    public async ValueTask<IDarkWsSession?> AuthenticateAsync(
-        HttpContext context, string? token, CancellationToken cancellationToken) {
-        if (string.IsNullOrEmpty(token)) return null;
-        var ticket = await tokens.ValidateAsync(token, cancellationToken);
-        if (ticket is null) return null;
-        return new AppSession(ticket.SessionId, ticket.Principal, ticket.AccountId, ticket.UserId);
-    }
-}
-```
-
-Register both once on the DarkWS builder:
-
-```csharp
-builder.Services
-    .AddDarkWs()
-    .AddHandlersFromAssemblyContaining<Program>()
-    .AddAuthenticator<AppAuthenticator, AppSession>();
-```
-
-A second `AddAuthenticator` call throws `InvalidOperationException` before changing
-any registration.
-
-Typed handlers receive the session through `HandlerBase<TSession>` and can also
-inject it into constructors and scoped services:
-
-```csharp
-[Handler("message")]
-public sealed class MessageHandler(MessageService messages) : HandlerBase<AppSession> {
-    [Action("send")]
-    public async Task<IResponse> SendAsync(MessageInput input) {
-        var result = await messages.SendAsync(Session.UserId, input);
-        await PublishAsync(BroadcastTarget.Group($"account:{Session.AccountId}"), "message:created", result);
-        return Ok(result);
-    }
-}
-```
-
-The session seen by an action is the one it was authorized with. An `auth:` or
-`logout` that arrives while the action runs does not change it;
-`IWebSocketConnection.Session` always shows the live value.
-
-`HttpContext.User` follows the authenticator's decision: it is replaced on
-authentication and logout, and a rejected upgrade leaves it anonymous.
 
 ## Authenticator lifetime
 
@@ -142,10 +85,7 @@ ticket, or open the socket anonymously and authenticate with `auth:` (see
 - Commands keep their order relative to requests on the connection.
 - Already running actions are not rolled back by logout.
 
-Both clients send these commands for you: `authenticate()`/`logout()` in the browser
-and `AuthenticateAsync`/`LogoutAsync` in .NET. They also can restore the session on
-every reconnect; see the [browser](../clients/browser.md#authentication) and
-[.NET](../clients/dotnet.md#authentication) client pages.
+The [client SDKs](../clients/authentication.md) send these commands and can restore sessions after reconnecting.
 
 ## React to session changes
 
@@ -155,12 +95,9 @@ the current one may be null. It is not called when
 `KeepSessionOnFailedAuthentication` keeps the session unchanged. See
 [Filters and hooks](pipeline.md#connection-hooks).
 
-## Changing groups
+## Changing groups {#changing-groups}
 
-Group membership is read from `IDarkWsSession.Groups` when the connection is added
-and after each re-authentication. If your application changes membership another
-way, call `Refresh(connection)` on the injected `IDarkWsConnections`; see
-[Broadcasts](broadcasts.md#connections-and-groups).
+See [session membership](sessions.md) for details.
 
 ## Responsibilities of the application
 

@@ -10,9 +10,58 @@ function Read-CSharpBlocks([string]$path) {
     return @([regex]::Matches($content, '(?ms)^```csharp[^\r\n]*\r?\n(.*?)^```\s*$') | ForEach-Object { $_.Groups[1].Value })
 }
 
+function Read-Example([string]$name, [string]$extension) {
+    return [System.IO.File]::ReadAllText((Join-Path $repository "website/examples/$name/example.$extension"))
+}
+
+function Test-GoExamples {
+    $hostTest = Join-Path $temporary "host_test.go"
+    [System.IO.File]::WriteAllText($hostTest, (Read-Example "testing/host" "go"))
+    $pipeline = Join-Path $temporary "pipeline.go"
+    $preamble = @'
+package pipeline
+
+import (
+    "context"
+    "encoding/json"
+    "errors"
+    "log"
+    "log/slog"
+    "time"
+
+    "github.com/Bobsans/DarkWS/go/v5/server"
+)
+'@
+    $filters = "request-filter", "scope", "action-filter", "hooks" | ForEach-Object { Read-Example "pipeline/$_" "go" }
+    $filters += "diagnostics", "backplane", "connections" | ForEach-Object { Read-Example "server/$_" "go" }
+    [System.IO.File]::WriteAllText($pipeline, ($preamble + "`n" + ($filters -join "`n")))
+    $chat = Join-Path $temporary "chat.go"
+    $chatTest = Join-Path $temporary "chat_test.go"
+    $fragments = "session", "history", "actions", "server" | ForEach-Object { Read-Example "chat/$_" "go" }
+    [System.IO.File]::WriteAllText($chat, ($fragments -join "`n"))
+    [System.IO.File]::WriteAllText($chatTest, (Read-Example "chat/test" "go"))
+    Push-Location (Join-Path $repository "go")
+    try {
+        go test $hostTest
+        if ($LASTEXITCODE -ne 0) { throw "Go testing host example failed" }
+        go test $pipeline
+        if ($LASTEXITCODE -ne 0) { throw "Go pipeline examples failed" }
+        go test $chat $chatTest
+        if ($LASTEXITCODE -ne 0) { throw "Go chat example failed" }
+        foreach ($example in "start/server", "start/client", "chat/client") {
+            go test (Join-Path $repository "website/examples/$example/example.go")
+            if ($LASTEXITCODE -ne 0) { throw "Go example failed: $example" }
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
 Push-Location $repository
 try {
     New-Item -ItemType Directory -Path $temporary | Out-Null
+    node packages/darkws/node_modules/typescript/bin/tsc -p website/examples/tsconfig.json
+    if ($LASTEXITCODE -ne 0) { throw "TypeScript examples failed" }
     $currentSdk = Join-Path $temporary "sdk"
     node packages/darkws/node_modules/typescript/bin/tsc -p packages/darkws/tsconfig.json --outDir $currentSdk --declaration false --declarationMap false --sourceMap false
     if ($LASTEXITCODE -ne 0) { throw "The browser SDK compilation failed" }
@@ -33,12 +82,22 @@ try {
         $env:DARKWS_DOCS_SDK = if ($case.Legacy) { Join-Path $legacyPackage $legacyManifest.main } else { Join-Path $currentSdk "index.js" }
         foreach ($page in @("getting-started.md", "guides/chat.md")) {
             $sourcePath = Join-Path $repository (Join-Path $case.Folder $page)
-            $blocks = Read-CSharpBlocks $sourcePath
             $chat = $page -eq "guides/chat.md"
             if ($chat -and [System.IO.File]::ReadAllText($sourcePath) -notmatch '<input\s+aria-label="Message"') {
                 throw "The chat message input must have its accessible name: $sourcePath"
             }
-            $segments = if ($chat) { @($blocks[4]) + $blocks[0..3] } else { $blocks[0..1] }
+            $segments = if ($case.Legacy) {
+                $blocks = Read-CSharpBlocks $sourcePath
+                if ($chat) { @($blocks[4]) + $blocks[0..3] } else { $blocks[0..1] }
+            } else {
+                $names = if ($chat) { "chat/server", "chat/session", "chat/history", "chat/actions", "chat/presence" } else { "start/server" }
+                foreach ($name in $names) {
+                    if (![System.IO.File]::ReadAllText($sourcePath).Contains('<CodeExample name="' + $name + '" />')) {
+                        throw "Missing $name in $sourcePath"
+                    }
+                    Read-Example $name "cs"
+                }
+            }
             $source = $segments -join "`n"
             $usings = @([regex]::Matches($source, '(?m)^using [\w.]+;\r?$') | ForEach-Object { $_.Value.Trim() } | Select-Object -Unique)
             $source = [regex]::Replace($source, '(?m)^using [\w.]+;\r?\n', '')
@@ -63,6 +122,7 @@ try {
             Write-Host "Documentation snippet passed: $($case.Folder)/$page"
         }
     }
+    Test-GoExamples
 } finally {
     $env:DARKWS_DOCS_NODE_SCRIPT = $oldScript
     $env:DARKWS_DOCS_SDK = $oldSdk

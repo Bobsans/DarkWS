@@ -5,15 +5,49 @@ DarkWS.Client.DarkWsClient.RequestWithOptionsAsync(string! action, DarkWS.Client
 DarkWS.Client.DarkWsClient.RequestWithOptionsAsync(string! action, DarkWS.Client.DarkWsRequestOptions! options, object? payload, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 DarkWS.Client.DarkWsClient.RequestWithOptionsAsync<TResponse>(string! action, DarkWS.Client.DarkWsRequestOptions! options, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<TResponse>!
 DarkWS.Client.DarkWsClient.RequestWithOptionsAsync<TResponse>(string! action, DarkWS.Client.DarkWsRequestOptions! options, object? payload, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<TResponse>!
+DarkWS.Client.DarkWsClient.SendActionAsync(string! action, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+DarkWS.Client.DarkWsClient.SendActionAsync(string! action, object? payload, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 DarkWS.Client.DarkWsClient.SendAsync(object? data, bool jsonify = true, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+DarkWS.Client.DarkWsClient.Stats() -> DarkWS.Client.DarkWsClientStats!
+DarkWS.Client.DarkWsClientOptions.AllowAnonymous.get -> bool
+DarkWS.Client.DarkWsClientOptions.AllowAnonymous.set -> void
 DarkWS.Client.DarkWsClientOptions.ControlTimeout.get -> System.TimeSpan?
 DarkWS.Client.DarkWsClientOptions.ControlTimeout.set -> void
+DarkWS.Client.DarkWsClientOptions.DisableHeartbeat.get -> bool
+DarkWS.Client.DarkWsClientOptions.DisableHeartbeat.set -> void
+DarkWS.Client.DarkWsClientOptions.Logger.get -> System.Action<string!, string!>?
+DarkWS.Client.DarkWsClientOptions.Logger.set -> void
+DarkWS.Client.DarkWsClientOptions.OnMessage.get -> System.Action<string!, System.Text.Json.JsonElement?>?
+DarkWS.Client.DarkWsClientOptions.OnMessage.set -> void
+DarkWS.Client.DarkWsClientOptions.OnSend.get -> System.Action<string!, string!>?
+DarkWS.Client.DarkWsClientOptions.OnSend.set -> void
 DarkWS.Client.DarkWsClientOptions.Query.get -> System.Func<System.Collections.Generic.IReadOnlyDictionary<string!, string!>!>?
 DarkWS.Client.DarkWsClientOptions.Query.set -> void
 DarkWS.Client.DarkWsClientOptions.ReconnectTimeout.get -> System.TimeSpan
 DarkWS.Client.DarkWsClientOptions.ReconnectTimeout.set -> void
 DarkWS.Client.DarkWsClientOptions.RequestOptions.get -> System.Func<string!, DarkWS.Client.DarkWsRequestOptions?>?
 DarkWS.Client.DarkWsClientOptions.RequestOptions.set -> void
+DarkWS.Client.DarkWsClientOptions.RequirePong.get -> bool
+DarkWS.Client.DarkWsClientOptions.RequirePong.set -> void
+DarkWS.Client.DarkWsClientOptions.StrictProtocol.get -> bool
+DarkWS.Client.DarkWsClientOptions.StrictProtocol.set -> void
+DarkWS.Client.DarkWsClientStats
+DarkWS.Client.DarkWsClientStats.BackgroundErrors.get -> long
+DarkWS.Client.DarkWsClientStats.ConnectionAttempts.get -> long
+DarkWS.Client.DarkWsClientStats.Connections.get -> long
+DarkWS.Client.DarkWsClientStats.DarkWsClientStats() -> void
+DarkWS.Client.DarkWsClientStats.DroppedErrors.get -> long
+DarkWS.Client.DarkWsClientStats.Notifications.get -> long
+DarkWS.Client.DarkWsClientStats.PendingRequests.get -> int
+DarkWS.Client.DarkWsClientStats.Reconnections.get -> long
+DarkWS.Client.DarkWsClientStats.RequestErrors.get -> long
+DarkWS.Client.DarkWsClientStats.Requests.get -> long
+DarkWS.Client.DarkWsClientStats.ResponseTimeouts.get -> long
+DarkWS.Client.DarkWsClientStats.Retries.get -> long
+DarkWS.Client.DarkWsClientStats.State.get -> DarkWS.Client.DarkWsClientState
+DarkWS.Client.DarkWsClientStats.SubscriptionOverflows.get -> long
+DarkWS.Client.DarkWsClientStats.Subscriptions.get -> int
+DarkWS.Client.DarkWsConnectionException.Sent.get -> bool
 DarkWS.Client.DarkWsRequestOptions
 DarkWS.Client.DarkWsRequestOptions.ConnectionClosedRetries.get -> int?
 DarkWS.Client.DarkWsRequestOptions.ConnectionClosedRetries.init -> void
@@ -30,4 +64,7 @@ DarkWS.Client.IDarkWsClient.RequestWithOptionsAsync(string! action, DarkWS.Clien
 DarkWS.Client.IDarkWsClient.RequestWithOptionsAsync(string! action, DarkWS.Client.DarkWsRequestOptions! options, object? payload, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 DarkWS.Client.IDarkWsClient.RequestWithOptionsAsync<TResponse>(string! action, DarkWS.Client.DarkWsRequestOptions! options, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<TResponse>!
 DarkWS.Client.IDarkWsClient.RequestWithOptionsAsync<TResponse>(string! action, DarkWS.Client.DarkWsRequestOptions! options, object? payload, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<TResponse>!
+DarkWS.Client.IDarkWsClient.SendActionAsync(string! action, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+DarkWS.Client.IDarkWsClient.SendActionAsync(string! action, object? payload, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 DarkWS.Client.IDarkWsClient.SendAsync(object? data, bool jsonify = true, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+DarkWS.Client.IDarkWsClient.Stats() -> DarkWS.Client.DarkWsClientStats!

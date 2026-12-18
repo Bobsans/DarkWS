@@ -1,0 +1,25 @@
+{
+  "sessions": [
+    { "reply": "auth:success", "allowAnonymous": false, "ready": true },
+    { "reply": "auth:failed", "allowAnonymous": true, "ready": true },
+    { "reply": "auth:failed", "allowAnonymous": false, "ready": false }
+  ],
+  "action": "room:update",
+  "disconnect": { "action": "test:drop", "sent": true, "reopen": false },
+  "beforeAuth": { "id": "@", "action": "room:update", "data": 10 },
+  "afterAuth": { "id": "@", "action": "room:update", "data": 20 },
+  "expected": 20,
+  "ignored": ["{", "[]", "{\"id\":\"@\"}"],
+  "oneWay": [
+    { "action": "audit:first" },
+    { "action": "audit:second", "data": null },
+    { "action": "audit:third", "data": { "value": 42 } }
+  ],
+  "requests": [
+    { "action": "test:ok", "reply": { "data": 42 } },
+    { "action": "test:reject", "reply": { "error": "invalid" } },
+    { "action": "test:empty", "reply": {} },
+    { "action": "test:null", "reply": { "data": null } }
+  ],
+  "stats": { "requests": 4, "requestErrors": 1, "notifications": 1, "pendingRequests": 0, "subscriptions": 1 }
+}

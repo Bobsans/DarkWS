@@ -5,18 +5,21 @@ title: Configuration and limits
 
 # Configuration and limits
 
+Set limits before accepting connections. This example restricts input to 256 KiB and allows eight concurrent requests per socket.
+
+<CodeExample name="server/configuration" />
+
+## Go defaults
+
+`server.New` copies options. Zero values select a 1 MiB input limit, 16 concurrent requests, 5 s for admission, 2 min idle, 30 s for writes and 10 s for broadcast writes. Negative limits or timeouts panic during setup. Without an explicit list the browser origin must match the request host.
+
+Use [`s.Shutdown(ctx)`](go.md#graceful-shutdown) to finish active requests.
+`ShutdownTimeout` defaults to 10 seconds. Use `s.Close()` for an immediate stop.
+
+## ASP.NET Core
+
 Configure `DarkWsOptions` through `AddDarkWs`, `services.Configure<DarkWsOptions>`,
-configuration binding, or `PostConfigure`; they run in the standard Options order:
-
-```csharp
-builder.Services.AddDarkWs(options => {
-    options.MaxMessageSizeBytes = 256 * 1024;
-    options.MaxConcurrentRequestsPerConnection = 8;
-    options.AllowedOrigins.Add("https://app.example.com");
-});
-
-builder.Services.Configure<DarkWsOptions>(builder.Configuration.GetSection("DarkWs"));
-```
+configuration binding, or `PostConfigure`; they run in the standard Options order.
 
 Options are validated when first resolved and on host startup; invalid values throw
 `OptionsValidationException`. Connections and singleton services capture the options
@@ -34,12 +37,13 @@ they use, so changing options at runtime does not reconfigure existing connectio
 | `RunActionsOnThreadPool` | `false` | Start actions on the thread pool |
 | `KeepAliveInterval` | 30 s | Transport keep-alive interval |
 | `KeepAliveTimeout` | 30 s | Transport PONG deadline (.NET 9 and later) |
-| `ReceiveIdleTimeout` | 2 min | Pending read deadline (.NET 8) |
+| `ReceiveIdleTimeout` | 2 min | Pending read deadline on all runtimes |
 | `SendTimeout` | 30 s | Socket write deadline, after the send lock is acquired |
+| `MaxConcurrentBroadcastSends` | 32 | Concurrent socket writes per local broadcast |
 | `BroadcastSendTimeout` | 10 s | Per-recipient broadcast write deadline, after the send lock is acquired |
 | `EnableCompression` | `false` | Negotiate permessage-deflate, each message compressed on its own |
 | `ShutdownTimeout` | 10 s | Handlers, close hooks, and close handshake on shutdown |
-| `AllowedOrigins` | empty (any) | Browser origins allowed to open the endpoint |
+| `AllowedOrigins` | empty (same host and port) | Browser origins allowed to open the endpoint |
 | `AuthenticationQueryParameter` | `token` | Query parameter passed to the authenticator on upgrade |
 | `AcceptAnonymousOnUpgradeAuthenticationException` | `false` | Accept anonymously when the upgrade authenticator throws |
 | `KeepSessionOnFailedAuthentication` | `false` | Keep the session after a failed `auth:` |
@@ -89,36 +93,30 @@ connections and per-user or per-IP limits in the host or reverse proxy.
 
 ## Liveness
 
-DarkWS detects dead peers differently per runtime:
-
-- **.NET 9 and 10**: the server sends transport PINGs every `KeepAliveInterval` and
-  aborts the connection when no PONG arrives within `KeepAliveTimeout`.
-- **.NET 8**: every pending socket read is bounded by `ReceiveIdleTimeout`, reset by
-  each received fragment. Idle clients must send application traffic within that
-  time. The DarkWS clients send text `ping` every 30 seconds by default. Transport
-  PONGs do not count. Admission waits do not pause the receive timer.
-
-Both clients also detect dead servers with their own ping/pong timeout.
+Every server enforces `ReceiveIdleTimeout` (2 minutes) while waiting for input.
+Each received data fragment resets it. Transport PONGs do not count as application
+traffic. Keep the client's text heartbeat enabled, including on .NET 9 and 10.
+Go and .NET 9+ also use transport PINGs and enforce `KeepAliveTimeout`.
+Both keep-alive settings default to 30 seconds. .NET 8 lacks a transport PONG deadline.
 
 ## Sending and shutdown
 
-- Writes to one connection are serialized. `SendTimeout` is the write deadline after
-  the connection's send lock is acquired; time spent queued behind other messages of
-  the same connection is not counted. On expiry the socket is aborted, and the
-  messages queued behind the stalled write are dropped.
-- Broadcasts use the shorter `BroadcastSendTimeout` per recipient, measured the same
-  way, so a slow client cannot hold up others and a busy one is not aborted for its
-  queue.
-- On shutdown the connection leaves storage immediately. Peer close cancels action,
-  authentication, authentication-hook, and command-write tokens. `ShutdownTimeout`
-  is one shared deadline for pending actions and commands, close hooks, and the
-  close handshake; after it the socket is aborted.
-- Callbacks that ignore cancellation keep their scope and deferred connection
-  resources until they finish. Shutdown still completes within its deadline;
-  late authentication results and replies are discarded. Copy required HTTP
-  context values before such work because the upgrade request can already be over.
-- The accepted socket is also closed and disposed if initial session registration
-  fails, including exceptions from the session's `Id` or `Groups`.
+The write timeout starts after the socket writer is acquired. A stalled write aborts
+the connection. See [local broadcast errors](broadcasts.md) for partial delivery.
+
+Resolve `DarkWsServer` from DI. Host shutdown starts draining automatically.
+Call `await server.ShutdownAsync(token)` outside handlers for explicit shutdown.
+For a single socket call `await server.CloseConnectionAsync(id, token)`.
+Go equivalents are `s.Shutdown(ctx)` and `s.CloseConnection(ctx, id)`.
+Both stop dispatching queued work, allow running actions to reply, then close sockets.
+Calling from the socket's own action initiates its close without waiting for itself.
+Peer disconnect cancels outstanding work. The default shutdown budget is 10 seconds.
+For immediate cancellation call `server.Close()` or `s.Close()`.
+Honor cancellation and copy HTTP data needed after the upgrade request ends.
+
+`server.Stats()` and `s.Stats()` report active connections and requests, cumulative
+outcomes and duration, queue pressure, authentication failures, broadcasts, local
+deliveries, write errors and shutdown timeouts. Reading a snapshot preserves totals.
 
 ## JSON
 
@@ -126,7 +124,7 @@ Both clients also detect dead servers with their own ping/pong timeout.
 DTO property names and case-insensitive reading. The envelope names `id`, `action`,
 `data`, and `error` are fixed by `JsonPropertyName` attributes and do not change with
 the naming policy. Clients must match the DTO schema inside `data`. The
-[Redis envelope](redis.md#wire-format) uses independent serializer settings.
+[Redis envelope](../redis-protocol.md#wire-format) uses independent serializer settings.
 
 ## Logging
 

@@ -1,0 +1,31 @@
+{
+  "version": "1.0",
+  "messages": [
+    { "target": 0, "targetId": null, "action": "refresh" },
+    { "target": 1, "targetId": "c1", "action": "reset", "data": null },
+    { "target": 2, "targetId": "s1", "action": "profile:changed", "data": { "display_name": "Ada" } },
+    { "target": 3, "targetId": "room", "action": "notice", "data": false },
+    {
+      "target": 4,
+      "targetId": null,
+      "action": "notice",
+      "groups": ["team", "room"],
+      "except": { "connectionId": "c1", "sessionId": "s1" },
+      "data": [1, 2]
+    }
+  ],
+  "invalid": [
+    { "targetId": null, "action": "notice" },
+    { "target": 0, "action": "notice" },
+    { "target": 0, "targetId": "room", "action": "notice" },
+    { "target": 0, "targetId": null, "action": " " },
+    { "target": 0, "targetId": null, "action": "notice", "extra": true },
+    { "target": 4, "targetId": null, "action": "notice", "groups": ["room"], "except": { "user": "a" } },
+    { "target": 4, "targetId": null, "action": "notice", "groups": ["room"], "except": { "sessionId": null } },
+    { "target": 99, "targetId": null, "action": "notice" },
+    { "target": 3, "targetId": "room", "action": "notice", "except": { "sessionId": "s1" } },
+    { "target": 4, "targetId": "room", "action": "notice", "groups": ["room"] },
+    { "target": 4, "targetId": null, "action": "notice" },
+    { "target": 4, "targetId": null, "action": "notice", "groups": [" "] }
+  ]
+}

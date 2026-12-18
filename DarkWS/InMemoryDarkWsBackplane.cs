@@ -14,8 +14,8 @@ internal sealed class InMemoryDarkWsBackplane : IDarkWsBackplane {
         }
 
         var listener = Volatile.Read(ref _listener);
-        // The publisher's token must not cancel writes to other connections once delivery has started.
-        return listener?.Invoke(message, CancellationToken.None) ?? ValueTask.CompletedTask;
+        // Stop dispatch on cancellation. Each started write owns its deadline.
+        return listener?.Invoke(message, cancellationToken) ?? ValueTask.CompletedTask;
     }
 
     public ValueTask SubscribeAsync(

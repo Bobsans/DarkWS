@@ -5,36 +5,23 @@ title: Handlers and actions
 
 # Handlers and actions
 
-A handler is a class marked with `[Handler(name)]` that derives from `HandlerBase`.
+Name each action once on the server. In Go, register a function with `server.Handle`. In ASP.NET Core, register an attributed class. Both examples expose `message:get` and `message:count` using an application message store.
+
+In ASP.NET Core, a handler is a class marked with `[Handler(name)]` that derives from `HandlerBase`.
 Its public methods marked with `[Action(name)]` are actions. A client calls an action
 by the combined name `handler:action`.
 
-```csharp
-using DarkWS;
-
-[Handler("message")]
-public sealed class MessageHandler(MessageService messages) : HandlerBase {
-    [Action("get")]
-    public async Task<IResponse> GetAsync(Guid id, CancellationToken cancellationToken) {
-        var message = await messages.FindAsync(id, cancellationToken);
-        return message is null ? Error("message:not-found") : Ok(message);
-    }
-
-    [Action("count")]
-    public IResponse Count() => Ok(messages.Count);
-}
-```
+<CodeExample name="server/messages" />
 
 ## Registration
 
+In Go, put the registrations above in `registerMessages`. Duplicate names panic at registration. `server.NoData` represents an absent input or result. An optional pointer receives nil for both absent and null data. Use `json.RawMessage` to distinguish them. Return `server.Error` for public errors. Other errors and panics produce `darkws:error:request-failed`. Honor `ctx.Done()` when the socket closes.
+
 Register handlers when you add DarkWS:
 
-```csharp
-builder.Services
-    .AddDarkWs()
-    .AddHandlersFromAssemblyContaining<Program>()
-    .AddHandlersFromAssembly(typeof(ExternalHandler).Assembly);
-```
+<CodeExample name="server/registration" />
+
+### ASP.NET Core
 
 Registration scans the assembly for classes with `[Handler]` and validates every
 action. Invalid declarations fail at startup with an `InvalidOperationException`
@@ -95,7 +82,7 @@ The request `data` field is deserialized into the action parameter with
 
 ## Results
 
-Return one of the helpers:
+In Go, return `(result, nil)` for data or `(server.NoData{}, nil)` for an acknowledgement. These are the C# equivalents.
 
 | Helper | Wire response |
 | --- | --- |
@@ -118,15 +105,9 @@ and send with `context.SendAsync(data)`.
 
 ## Errors
 
-Throw `ErrorResponseException` from anywhere in the call chain to return a
-controlled error:
+Use `ErrorResponseException` in C# or return `server.Error` in Go to expose a stable code and optional public details.
 
-```csharp
-if (!await permissions.CanEditAsync(Session.UserId, id)) {
-    throw new ErrorResponseException("message:forbidden");
-}
-throw new ErrorResponseException<ValidationDetails>("message:invalid", details);
-```
+<CodeExample name="server/errors" />
 
 Any other exception is logged as an error and answered with
 `darkws:error:request-failed`. Its message is never sent to the client. To create
@@ -137,16 +118,9 @@ Built-in error codes are listed in [Protocol](../protocol.md#error-codes).
 
 ## Authorization
 
-Handlers require an authenticated session by default. Mark a handler or a single
-action with `[AllowAnonymous]` to make it public:
+Actions require a session by default. Allow anonymous access explicitly with `[AllowAnonymous]` or `server.AllowAnonymous`.
 
-```csharp
-[Handler("system"), AllowAnonymous]
-public sealed class SystemHandler : HandlerBase {
-    [Action("ping")]
-    public IResponse Ping() => Ok(new { ServerTime = DateTimeOffset.UtcNow });
-}
-```
+<CodeExample name="server/public" />
 
 A call to a protected action without a session returns
 `darkws:error:authorization-required`.

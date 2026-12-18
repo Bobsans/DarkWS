@@ -503,7 +503,7 @@ public sealed class ConnectionLimitsTests {
         await host.StopAsync(timeout.Token);
     }
 
-    // Either the ASP.NET WebSocket middleware or DarkWsOptions.AllowedOrigins rejects cross-site upgrades.
+    // A configured middleware list may further restrict the DarkWS list.
     [TestCase(false)]
     [TestCase(true)]
     public async Task AllowedOriginsRejectCrossSiteUpgradesBeforeDarkWsRuns(bool darkWsOption) {
@@ -514,8 +514,9 @@ public sealed class ConnectionLimitsTests {
                 services.AddRouting();
                 services.AddSingleton<DarkWsConnectionHooks>(lifecycle);
                 services.AddDarkWs(options => {
-                    if (darkWsOption) {
-                        options.AllowedOrigins.Add("https://APP.example");
+                    options.AllowedOrigins.Add("https://APP.example");
+                    if (!darkWsOption) {
+                        options.AllowedOrigins.Add("https://attacker.example");
                     }
                 });
             })

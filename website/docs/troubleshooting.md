@@ -5,6 +5,8 @@ title: Troubleshooting
 
 # Troubleshooting
 
+Check the WebSocket [handshake and close codes](protocol.md#close-and-http-status-codes) first. Then compare the action and payload with the [request contract](clients/requests.md). Check [reconnection](clients/reconnection.md) before retrying.
+
 ## The upgrade fails
 
 | Symptom | Cause and fix |
@@ -88,3 +90,7 @@ causes:
 
 `OptionsValidationException` means an option is out of range, for example a zero
 timeout.
+
+## Go diagnostics
+
+Check `c.Err()` when `c.Done()` closes. `client.ErrBusy` indicates a local pending limit. A `darkws:error:busy` response comes from the server. If only one subscription closes, inspect `updates.Err()` for `client.ErrSlowConsumer` and reload state.

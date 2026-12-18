@@ -13,6 +13,7 @@ namespace DarkWS;
 
 internal sealed class WebSocketHandler(
     DarkWsActionRegistry actions,
+    DarkWsServer server,
     ConnectionStorage storage,
     IBroadcaster broadcaster,
     IEnumerable<DarkWsConnectionHooks> hooks,
@@ -35,17 +36,25 @@ internal sealed class WebSocketHandler(
         WebSocketConnection connection,
         CancellationToken cancellationToken = default
     ) {
+        var lifetime = server.Register(connection);
+        if (lifetime is null) {
+            connection.Dispose();
+            return;
+        }
         List<Task>? tasks = null;
         CancellationTokenSource? requests = null;
         SemaphoreSlim? requestPlaces = null;
+        using var reading = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Force.Token);
         Task? reader = null;
         Task? admission = null;
         Task? replies = null;
 
         try {
             tasks = [];
-            requests = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            requests = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Force.Token);
+            using var dispatch = CancellationTokenSource.CreateLinkedTokenSource(requests.Token, lifetime.Drain.Token);
             requestPlaces = new SemaphoreSlim(_options.MaxConcurrentRequestsPerConnection, _options.MaxConcurrentRequestsPerConnection);
+            connection.Counters = server.Counters;
             storage.Add(connection);
             var connectionContext = CreateContext(connection, requests.Token);
             var queue = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(_options.MaxConcurrentRequestsPerConnection + CommandReserve) {
@@ -62,15 +71,22 @@ internal sealed class WebSocketHandler(
                 FullMode = BoundedChannelFullMode.DropWrite
             });
             foreach (var hook in hooks) {
-                await hook.OnOpenAsync(connectionContext);
+                try {
+                    await hook.OnOpenAsync(connectionContext);
+                } catch {
+                    Interlocked.Increment(ref server.Counters.HookErrors);
+                    throw;
+                }
             }
 
             admission = AdmitMessagesAsync(connection, incoming.Reader, queue.Writer, requestPlaces, requests);
             replies = ReplyToPingsAsync(connection, pings.Reader, requests);
-            reader = ReceiveAsync(connection, incoming.Writer, pings.Writer, requests, cancellationToken);
+            reader = ReceiveAsync(connection, incoming.Writer, pings.Writer, requests, reading.Token, lifetime.Drain.Token);
             try {
                 // Messages are handled in arrival order; the reader cancels requests when it stops.
-                while (await queue.Reader.WaitToReadAsync(requests.Token) && queue.Reader.TryPeek(out var data)) {
+                while (await queue.Reader.WaitToReadAsync(dispatch.Token) && queue.Reader.TryPeek(out var data)) {
+                    lifetime.Drain.Token.ThrowIfCancellationRequested();
+                    dispatch.Token.ThrowIfCancellationRequested();
                     if (data.AsSpan().StartsWith(_auth) || data.AsSpan().SequenceEqual(_logout)) {
                         queue.Reader.TryRead(out _);
                         var command = ProcessCommandAsync(data, connection, requests.Token);
@@ -83,10 +99,12 @@ internal sealed class WebSocketHandler(
                             tasks.RemoveAll(it => it.IsCompleted);
                             // The request keeps its queue place while waiting for a slot, so the queue bound stays exact.
                             if (tasks.Count >= _options.MaxConcurrentRequestsPerConnection) {
-                                await Task.WhenAny(tasks).WaitAsync(requests.Token);
+                                await Task.WhenAny(tasks).WaitAsync(dispatch.Token);
                                 tasks.RemoveAll(it => it.IsCompleted);
                             }
 
+                            lifetime.Drain.Token.ThrowIfCancellationRequested();
+                            dispatch.Token.ThrowIfCancellationRequested();
                             tasks.Add(ProcessMessageAsync(input, connection, requests.Token));
                         }
 
@@ -94,6 +112,9 @@ internal sealed class WebSocketHandler(
                         requestPlaces.Release();
                     }
                 }
+            } catch (OperationCanceledException) when (lifetime.Drain.IsCancellationRequested && !requests.IsCancellationRequested) {
+                // Keep the connection writable until every dispatched action has replied.
+                await Task.WhenAll(tasks).WaitAsync(requests.Token);
             } catch (OperationCanceledException) when (requests.IsCancellationRequested && !cancellationToken.IsCancellationRequested) {
                 // The reader stopped: the peer closed or the transport failed. Its outcome is observed below.
             }
@@ -108,18 +129,22 @@ internal sealed class WebSocketHandler(
         } catch (Exception error) {
             Log.HandlerFailed(logger, error);
         } finally {
-            if (requests is not null && requestPlaces is not null) {
-                if (admission is not null) {
-                    tasks!.Add(admission);
+            try {
+                if (requests is not null && requestPlaces is not null) {
+                    if (admission is not null) {
+                        tasks!.Add(admission);
+                    }
+                    if (replies is not null) {
+                        tasks!.Add(replies);
+                    }
+                    await ShutdownAsync(connection, tasks!, requests, reader, requestPlaces, reading, lifetime.Force.Token);
+                } else {
+                    connection.Dispose();
+                    requests?.Dispose();
+                    requestPlaces?.Dispose();
                 }
-                if (replies is not null) {
-                    tasks!.Add(replies);
-                }
-                await ShutdownAsync(connection, tasks!, requests, reader, requestPlaces);
-            } else {
-                connection.Dispose();
-                requests?.Dispose();
-                requestPlaces?.Dispose();
+            } finally {
+                server.Complete(connection.Id, lifetime);
             }
         }
     }
@@ -145,7 +170,8 @@ internal sealed class WebSocketHandler(
         ChannelWriter<byte[]> incoming,
         ChannelWriter<bool> pings,
         CancellationTokenSource requests,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        CancellationToken draining
     ) {
         try {
             while (connection.IsOpen && !cancellationToken.IsCancellationRequested) {
@@ -154,9 +180,13 @@ internal sealed class WebSocketHandler(
                     return;
                 }
 
+                if (draining.IsCancellationRequested) {
+                    continue;
+                }
                 if (message.Data.AsSpan().SequenceEqual(_ping)) {
                     pings.TryWrite(true);
                 } else if (!incoming.TryWrite(message.Data)) {
+                    Interlocked.Increment(ref server.Counters.QueueOverflows);
                     await connection.CloseOutputAsync(WebSocketCloseStatus.PolicyViolation, "Admission queue capacity exceeded", cancellationToken);
                     return;
                 }
@@ -174,6 +204,7 @@ internal sealed class WebSocketHandler(
             await foreach (var data in incoming.ReadAllAsync(requests.Token)) {
                 if (data.AsSpan().StartsWith(_auth) || data.AsSpan().SequenceEqual(_logout)) {
                     if (!queue.TryWrite(data)) {
+                        Interlocked.Increment(ref server.Counters.QueueOverflows);
                         await connection.CloseOutputAsync(WebSocketCloseStatus.PolicyViolation, "Command queue capacity exceeded", requests.Token);
                         return;
                     }
@@ -221,6 +252,7 @@ internal sealed class WebSocketHandler(
         } catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) {
             var input = await ReadMessageAsync(data, connection, cancellationToken);
             if (input is not null) {
+                Interlocked.Increment(ref server.Counters.Busy);
                 await new ErrorResponse(_options.BusyError).WriteResultAsync(new ResponseContext(connection, input.Id, _options), cancellationToken);
             }
         }
@@ -240,6 +272,7 @@ internal sealed class WebSocketHandler(
 
             return message;
         } catch (JsonException error) {
+            Interlocked.Increment(ref server.Counters.Malformed);
             Log.InvalidRequest(logger, error);
             var requestId = TryReadRequestId(bytes);
             if (requestId is not null) {
@@ -259,8 +292,15 @@ internal sealed class WebSocketHandler(
             : ProcessMessageCoreAsync(message, connection, session, cancellationToken);
     }
 
+    private enum RequestOutcome { Failed, Rejected, Completed }
+
     private async Task ProcessMessageCoreAsync(InputMessage message, IWebSocketConnection connection, IDarkWsSession? session, CancellationToken cancellationToken) {
         var response = new ResponseContext(connection, message.Id, _options);
+        var counters = server.Counters;
+        var started = Stopwatch.GetTimestamp();
+        Interlocked.Increment(ref counters.Requests);
+        Interlocked.Increment(ref counters.ActiveRequests);
+        var outcome = RequestOutcome.Failed;
         try {
             cancellationToken.ThrowIfCancellationRequested();
             try {
@@ -269,6 +309,11 @@ internal sealed class WebSocketHandler(
                 var result = await HandleMessageAsync(message, connection, session, scope.ServiceProvider, cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 await result.WriteResultAsync(response, cancellationToken);
+                outcome = result switch {
+                    IErrorResponse rejection when rejection.Error == _options.RequestFailedError => RequestOutcome.Failed,
+                    IErrorResponse => RequestOutcome.Rejected,
+                    _ => RequestOutcome.Completed
+                };
             } catch (Exception error) when (!response.HasStarted && !cancellationToken.IsCancellationRequested) {
                 // Nothing was sent yet, so the stable error cannot duplicate or follow a partial result.
                 Log.ResponseFailed(logger, message.Id, error);
@@ -280,6 +325,18 @@ internal sealed class WebSocketHandler(
             Log.ResponseClosed(logger, message.Id, error);
         } catch (Exception error) {
             Log.ResponseFailed(logger, message.Id, error);
+        } finally {
+            Interlocked.Decrement(ref counters.ActiveRequests);
+            Interlocked.Add(ref counters.RequestDuration, Stopwatch.GetElapsedTime(started).Ticks);
+            if (cancellationToken.IsCancellationRequested) {
+                Interlocked.Increment(ref counters.Canceled);
+            } else if (outcome == RequestOutcome.Completed) {
+                Interlocked.Increment(ref counters.Completed);
+            } else if (outcome == RequestOutcome.Rejected) {
+                Interlocked.Increment(ref counters.Rejected);
+            } else {
+                Interlocked.Increment(ref counters.Failed);
+            }
         }
     }
 
@@ -386,10 +443,14 @@ internal sealed class WebSocketHandler(
         } catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) {
             throw;
         } catch (Exception error) {
+            Interlocked.Increment(ref server.Counters.AuthenticationErrors);
             Log.AuthenticationFailed(logger, error);
         }
 
         cancellationToken.ThrowIfCancellationRequested();
+        if (session is null) {
+            Interlocked.Increment(ref server.Counters.AuthenticationRejections);
+        }
         if (session is not null || !_options.KeepSessionOnFailedAuthentication) {
             await SetSessionAsync(connection, session, cancellationToken);
         } else {
@@ -407,7 +468,12 @@ internal sealed class WebSocketHandler(
         var context = CreateContext(connection, cancellationToken);
         foreach (var hook in hooks) {
             cancellationToken.ThrowIfCancellationRequested();
-            await hook.OnAuthenticatedAsync(context, previousSession);
+            try {
+                await hook.OnAuthenticatedAsync(context, previousSession);
+            } catch {
+                Interlocked.Increment(ref server.Counters.HookErrors);
+                throw;
+            }
         }
     }
 
@@ -416,12 +482,15 @@ internal sealed class WebSocketHandler(
         List<Task> tasks,
         CancellationTokenSource requests,
         Task? reader,
-        SemaphoreSlim requestPlaces
+        SemaphoreSlim requestPlaces,
+        CancellationTokenSource reading,
+        CancellationToken force
     ) {
         // Close first, so a ConnectionStorage.Add racing with removal sees a closed connection and ignores it.
         connection.BeginClosing();
         storage.Remove(connection);
-        using var timeout = new CancellationTokenSource(_options.ShutdownTimeout);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(force);
+        timeout.CancelAfter(_options.ShutdownTimeout);
         tasks.Add(requests.CancelAsync());
         try {
             await Task.WhenAll(tasks).WaitAsync(timeout.Token);
@@ -439,6 +508,7 @@ internal sealed class WebSocketHandler(
                 tasks.Add(closing);
                 await closing.WaitAsync(timeout.Token);
             } catch (Exception error) {
+                Interlocked.Increment(ref server.Counters.HookErrors);
                 Log.CloseHookFailed(logger, error);
             }
         }
@@ -454,6 +524,9 @@ internal sealed class WebSocketHandler(
 
         if (reader is not null) {
             try {
+                if (connection.WebSocket.State is WebSocketState.Closed or WebSocketState.Aborted) {
+                    await reading.CancelAsync();
+                }
                 // Admission may initiate close while the transport reader awaits the peer's close frame.
                 await reader.WaitAsync(timeout.Token);
             } catch (OperationCanceledException) when (timeout.IsCancellationRequested) {

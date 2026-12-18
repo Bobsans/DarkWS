@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths: &site-inputs
       - website/**
+      - go/**
       - assets/**
       - packages/darkws/src/**
       - packages/darkws/package.json
@@ -46,39 +47,28 @@ jobs:
           persist-credentials: false
 
       - name: Set up .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: website/package-lock.json
 
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
       - name: Install site dependencies
         run: npm ci --prefix website
 
-      # Low findings pass: deepmerge, pulled in by Docusaurus through @svgr/plugin-svgo, has no
-      # patched release (GHSA-gcqx-w48m-w2h4 covers every 4.2+ version) and only merges build-time
-      # SVGO config. Lower the level again once deepmerge ships a fix.
-      # GHSA-g3hv-75wg-m249 passes: it marks every minimatch below 11.0.1, but the amplified code
-      # (firstPhasePreProcess) exists only since 9.x. typedoc gets 11.x through an override; the
-      # remaining 3.x copy, used by serve-handler for `docusaurus serve`, has no such code and cannot
-      # take 11.x, whose CommonJS export is not callable. Drop the exception once serve-handler moves on.
       - name: Audit site dependencies
-        working-directory: website
-        run: |
-          (npm audit --json || true) | node -e '
-            const allowed = ["GHSA-g3hv-75wg-m249"];
-            const rank = { info: 0, low: 1, moderate: 2, high: 3, critical: 4 };
-            const { vulnerabilities } = JSON.parse(require("fs").readFileSync(0, "utf8"));
-            const failing = Object.values(vulnerabilities).flatMap(entry => entry.via)
-              .filter(via => typeof via === "object" && rank[via.severity] >= rank.moderate && !allowed.some(id => via.url.endsWith(id)));
-            for (const via of failing) console.log(`${via.severity} ${via.name} ${via.range} ${via.url} ${via.title}`);
-            process.exit(failing.length ? 1 : 0);
-          '
+        run: npm audit --prefix website
 
       - name: Install browser SDK test tools
         run: npm ci --prefix packages/darkws
@@ -93,6 +83,9 @@ jobs:
 
       - name: Build site
         run: npm run build --prefix website
+
+      - name: Check bilingual examples in the generated site
+        run: node website/check-examples.js
 
       - name: Upload site
         if: github.event_name != 'pull_request'

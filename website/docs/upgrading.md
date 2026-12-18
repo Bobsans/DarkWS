@@ -5,9 +5,9 @@ title: Upgrading to 5.0
 
 # Upgrading to 5.0
 
-All packages share one version. Upgrade the server, Redis instances, and clients
-together. The full list of changes is in the
-[changelog](https://github.com/Bobsans/DarkWS/blob/main/CHANGELOG.md).
+These migration steps cover .NET and browser applications moving from 4.x. Official packages share one release version. Within a [WebSocket protocol](protocol.md) major you can upgrade peers in either order. Before enabling new routing features, check all consumers of the [Redis channel](redis-protocol.md).
+
+[Changelog](https://github.com/Bobsans/DarkWS/blob/main/CHANGELOG.md)
 
 ## Server registration
 
@@ -44,7 +44,7 @@ Custom backplanes and tests rename `DarkWsBroadcast` to `BroadcastMessage`,
 `TargetType`/`GroupNames`, then recompile. The Redis wire format is unchanged, so 4.x
 and 5.0 nodes still exchange single-target messages. Before using `Groups` or
 exclusions, upgrade every node on the channel (see
-[Redis wire format](server/redis.md#wire-format)).
+[Redis wire format](redis-protocol.md#wire-format)).
 
 Redis deliveries now run concurrently: do not rely on broadcast order on one
 connection.
